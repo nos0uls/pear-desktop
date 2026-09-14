@@ -20,6 +20,9 @@ export const setupAppControls = () => {
 function restartInternal() {
   app.relaunch({ execPath: process.env.PORTABLE_EXECUTABLE_FILE });
   // ExecPath will be undefined if not running portable app, resulting in default behavior
+  // Release the single-instance lock so the relaunched process can acquire it
+  // (it spawns while the old process is still quitting and would otherwise exit)
+  app.releaseSingleInstanceLock();
   app.quit();
 }
 
