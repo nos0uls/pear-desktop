@@ -42,8 +42,18 @@ const LocalStorageSchema = z.object({
   provider: ProviderNameSchema,
 });
 
+// Carousel order is dynamic: providers with actual content sort first,
+// failed/empty ones sink to the back. The bias only grows as providers
+// settle (fetching → done), so the order stabilizes within seconds and
+// the user never lands on a dead tab while a sibling has lyrics.
+export const orderedProviders = runWithOwner(reactiveOwner, () =>
+  createMemo(() =>
+    Array.from(providerNames).sort((a, b) => providerBias(b) - providerBias(a)),
+  ),
+)!;
+
 export const providerIdx = runWithOwner(reactiveOwner, () =>
-  createMemo(() => providerNames.indexOf(lyricsStore.provider)),
+  createMemo(() => orderedProviders().indexOf(lyricsStore.provider)),
 )!;
 
 const shouldSwitchProvider = (providerData: ProviderState) => {
@@ -173,18 +183,18 @@ export const LyricsPicker = (props: {
   const next = () => {
     setHasManuallySwitchedProvider(true);
     setLyricsStore('provider', (prevProvider) => {
-      const idx = providerNames.indexOf(prevProvider);
-      return providerNames[(idx + 1) % providerNames.length];
+      const ordered = orderedProviders();
+      const idx = ordered.indexOf(prevProvider);
+      return ordered[(idx + 1) % ordered.length];
     });
   };
 
   const previous = () => {
     setHasManuallySwitchedProvider(true);
     setLyricsStore('provider', (prevProvider) => {
-      const idx = providerNames.indexOf(prevProvider);
-      return providerNames[
-        (idx + providerNames.length - 1) % providerNames.length
-      ];
+      const ordered = orderedProviders();
+      const idx = ordered.indexOf(prevProvider);
+      return ordered[(idx + ordered.length - 1) % ordered.length];
     });
   };
 
@@ -205,7 +215,7 @@ export const LyricsPicker = (props: {
 
       <div class="lyrics-picker-content">
         <div class="lyrics-picker-content-label">
-          <Index each={providerNames}>
+          <Index each={orderedProviders()}>
             {(provider) => (
               <div
                 class="lyrics-picker-item"
@@ -279,11 +289,11 @@ export const LyricsPicker = (props: {
         </div>
 
         <ul class="lyrics-picker-content-dots">
-          <For each={providerNames}>
-            {(_, idx) => (
+          <For each={orderedProviders()}>
+            {(name, idx) => (
               <li
                 class="lyrics-picker-dot"
-                onClick={() => setLyricsStore('provider', providerNames[idx()])}
+                onClick={() => setLyricsStore('provider', name)}
                 style={{
                   background: idx() === providerIdx() ? 'white' : 'black',
                 }}
