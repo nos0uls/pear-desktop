@@ -1,6 +1,6 @@
 import { autoUpdate, offset, size } from '@floating-ui/dom';
 import { useFloating } from 'solid-floating-ui';
-import { createSignal, Match, Show, Switch } from 'solid-js';
+import { createSignal, Match, onCleanup, Show, Switch } from 'solid-js';
 import { type JSX } from 'solid-js/jsx-runtime';
 import { Portal } from 'solid-js/web';
 import { css } from 'solid-styled-components';
@@ -29,10 +29,14 @@ const itemStyle = cacheNoArgs(
     user-select: none;
     -webkit-user-drag: none;
 
-    transition: all 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+    transition:
+      background-color 0.15s ease,
+      opacity 0.15s ease;
 
-    &:hover {
+    &:hover,
+    &:focus {
       background-color: rgba(255, 255, 255, 0.1);
+      outline: none;
     }
 
     &:active {
@@ -41,6 +45,12 @@ const itemStyle = cacheNoArgs(
 
     &[data-selected='true'] {
       background-color: rgba(255, 255, 255, 0.2);
+    }
+
+    &[data-disabled='true'] {
+      opacity: 0.4;
+      cursor: default;
+      pointer-events: none;
     }
 
     & * {
@@ -155,6 +165,7 @@ type BasePanelItemProps = {
   chip?: string;
   toolTip?: string;
   commandId?: number;
+  enabled?: boolean;
 };
 type NormalPanelItemProps = BasePanelItemProps & {
   type: 'normal';
@@ -182,6 +193,20 @@ export type PanelItemProps =
   | CheckboxPanelItemProps;
 export const PanelItem = (props: PanelItemProps) => {
   const [open, setOpen] = createSignal(false);
+  // Aborts every document-level listener attached while the submenu is open —
+  // otherwise they pile up across hovers and never get removed
+  let submenuAbort: AbortController | undefined;
+  let disposed = false;
+  const closeSubmenu = () => {
+    submenuAbort?.abort();
+    submenuAbort = undefined;
+    setOpen(false);
+  };
+  onCleanup(() => {
+    disposed = true;
+    submenuAbort?.abort();
+  });
+
   const [toolTipOpen, setToolTipOpen] = createSignal(false);
   const [toolTip, setToolTip] = createSignal<HTMLElement | null>(null);
   const [anchor, setAnchor] = createSignal<HTMLElement | null>(null);
@@ -205,6 +230,8 @@ export const PanelItem = (props: PanelItemProps) => {
   });
 
   const handleHover = (event: MouseEvent) => {
+    if (props.enabled === false) return;
+
     setToolTipOpen(true);
     event.target?.addEventListener(
       'mouseleave',
@@ -216,7 +243,11 @@ export const PanelItem = (props: PanelItemProps) => {
 
     if (props.type === 'submenu') {
       const timer = setTimeout(() => {
+        if (disposed) return;
         setOpen(true);
+
+        submenuAbort?.abort();
+        const { signal } = (submenuAbort = new AbortController());
 
         let mouseX = event.clientX;
         let mouseY = event.clientY;
@@ -224,19 +255,21 @@ export const PanelItem = (props: PanelItemProps) => {
           mouseX = event.clientX;
           mouseY = event.clientY;
         };
-        document.addEventListener('mousemove', onMouseMove);
+        document.addEventListener('mousemove', onMouseMove, { signal });
 
         event.target?.addEventListener(
           'mouseleave',
           () => {
-            setTimeout(() => {
+            const closeTimer = setTimeout(() => {
+              if (signal.aborted) return;
+
               document.removeEventListener('mousemove', onMouseMove);
               const parents = getParents(
                 document.elementFromPoint(mouseX, mouseY),
               );
 
               if (!parents.includes(child())) {
-                setOpen(false);
+                closeSubmenu();
               } else {
                 const onOtherHover = (event: MouseEvent) => {
                   const parents = getParents(event.target as HTMLElement);
@@ -250,20 +283,27 @@ export const PanelItem = (props: PanelItemProps) => {
                       it instanceof HTMLElement &&
                       it.classList.contains(itemStyle()),
                   );
-                  const isChild = closestLevel.startsWith(
-                    props.level.join('/'),
-                  );
+                  const levelKey = props.level.join('/');
+                  const isChild =
+                    closestLevel === levelKey ||
+                    closestLevel.startsWith(`${levelKey}/`);
 
                   if (isOtherItem && !isChild) {
-                    setOpen(false);
-                    document.removeEventListener('mousemove', onOtherHover);
+                    closeSubmenu();
                   }
                 };
-                document.addEventListener('mousemove', onOtherHover);
+                document.addEventListener('mousemove', onOtherHover, {
+                  signal,
+                });
               }
             }, 225);
+            // don't let the delayed close run after the submenu was closed
+            // or the item unmounted — it would act on a stale generation
+            signal.addEventListener('abort', () => clearTimeout(closeTimer), {
+              once: true,
+            });
           },
-          { once: true },
+          { once: true, signal },
         );
       }, 225);
 
@@ -277,7 +317,29 @@ export const PanelItem = (props: PanelItemProps) => {
     }
   };
 
+  const handleKeyDown = (event: KeyboardEvent) => {
+    if (
+      props.enabled === false ||
+      props.type !== 'submenu' ||
+      (event.key !== 'ArrowRight' && event.key !== 'Enter')
+    ) {
+      return;
+    }
+
+    event.preventDefault();
+    event.stopPropagation();
+    setOpen(true);
+    // move focus into the freshly opened sub-panel's first enabled item
+    queueMicrotask(() => {
+      child()
+        ?.querySelector<HTMLElement>(':scope > li:not([data-disabled])')
+        ?.focus({ preventScroll: true });
+    });
+  };
+
   const handleClick = async () => {
+    if (props.enabled === false) return;
+
     await window.ipcRenderer.invoke('peard:menu-event', props.commandId);
     if (props.type === 'radio') {
       props.onChange?.(!props.checked);
@@ -291,10 +353,13 @@ export const PanelItem = (props: PanelItemProps) => {
   return (
     <li
       class={itemStyle()}
+      data-disabled={props.enabled === false || undefined}
       data-selected={open()}
       onClick={handleClick}
+      onKeyDown={handleKeyDown}
       onMouseEnter={handleHover}
       ref={setAnchor}
+      tabIndex={-1}
     >
       <Switch fallback={<div class={itemIconStyle()} />}>
         <Match when={props.type === 'checkbox' && props.checked}>
@@ -361,14 +426,20 @@ export const PanelItem = (props: PanelItemProps) => {
           anchor={anchor()}
           data-level={props.type === 'submenu' && props.level.join('/')}
           offset={{ mainAxis: 8 }}
+          onClose={() => {
+            closeSubmenu();
+            anchor()?.focus({ preventScroll: true });
+          }}
           open={open()}
           placement={'right-start'}
           ref={setChild}
         >
-          {props.type === 'submenu' && props.children}
+          <Show when={props.type === 'submenu' && open()}>
+            {props.type === 'submenu' ? props.children : null}
+          </Show>
         </Panel>
       </Show>
-      <Show when={props.toolTip}>
+      <Show when={props.toolTip && toolTipOpen()}>
         <Portal>
           <div
             class={popupStyle()}
@@ -385,9 +456,7 @@ export const PanelItem = (props: PanelItemProps) => {
               exitActiveClass={animationStyle().exitActive}
               exitToClass={animationStyle().exitTo}
             >
-              <Show when={toolTipOpen()}>
-                <div class={toolTipStyle()}>{props.toolTip}</div>
-              </Show>
+              <div class={toolTipStyle()}>{props.toolTip}</div>
             </Transition>
           </div>
         </Portal>

@@ -6,7 +6,14 @@ import {
   size,
 } from '@floating-ui/dom';
 import { useFloating } from 'solid-floating-ui';
-import { createSignal, type JSX, Show, splitProps, mergeProps } from 'solid-js';
+import {
+  createEffect,
+  createSignal,
+  type JSX,
+  Show,
+  splitProps,
+  mergeProps,
+} from 'solid-js';
 import { Portal } from 'solid-js/web';
 import { css } from 'solid-styled-components';
 import { Transition } from 'solid-transition-group';
@@ -22,7 +29,7 @@ const panelStyle = cacheNoArgs(
     max-width: var(--max-width, 100%);
     max-height: var(--max-height, 100%);
 
-    z-index: 10000;
+    z-index: 10000001;
     width: fit-content;
     height: fit-content;
 
@@ -30,6 +37,7 @@ const panelStyle = cacheNoArgs(
     box-sizing: border-box;
     border-radius: 8px;
     overflow: auto;
+    outline: none;
 
     background-color: color-mix(
       in srgb,
@@ -83,6 +91,7 @@ export type PanelProps = JSX.HTMLAttributes<HTMLUListElement> & {
   open?: boolean;
   anchor?: HTMLElement | null;
   children: JSX.Element;
+  onClose?: () => void;
 
   placement?: Placement;
   offset?: OffsetOptions;
@@ -91,7 +100,7 @@ export const Panel = (props: PanelProps) => {
   const [elements, local, leftProps] = splitProps(
     mergeProps({ placement: 'bottom' }, props),
     ['anchor', 'children'],
-    ['open', 'placement', 'offset'],
+    ['onClose', 'open', 'placement', 'offset'],
   );
 
   const [panel, setPanel] = createSignal<HTMLElement | null>(null);
@@ -118,6 +127,49 @@ export const Panel = (props: PanelProps) => {
       flip({ fallbackStrategy: 'initialPlacement' }),
     ],
   });
+
+  // grab focus when the panel opens so arrow keys work even when it was
+  // opened with the mouse (focus would otherwise stay outside the panel)
+  createEffect(() => {
+    if (local.open) {
+      panel()?.focus({ preventScroll: true });
+    }
+  });
+
+  const handleKeyDown = (event: KeyboardEvent) => {
+    const list = panel();
+    if (!list) return;
+
+    // sub-panels are portaled, so direct <li> children are this panel's items
+    const items = Array.from(
+      list.querySelectorAll<HTMLElement>(':scope > li'),
+    ).filter((it) => !it.hasAttribute('data-disabled'));
+    if (items.length === 0) return;
+
+    const current = items.indexOf(document.activeElement as HTMLElement);
+    const focusAt = (index: number) =>
+      items[(index + items.length) % items.length]?.focus({
+        preventScroll: true,
+      });
+
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      focusAt(current + 1);
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      focusAt(current === -1 ? items.length - 1 : current - 1);
+    } else if (event.key === 'Enter') {
+      if (current >= 0) {
+        event.preventDefault();
+        items[current]?.click();
+      }
+    } else if (event.key === 'ArrowLeft' || event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      local.onClose?.();
+    }
+    // ArrowRight on submenu items is handled by PanelItem itself
+  };
 
   const originX = () => {
     if (position.placement.includes('left')) return '100%';
@@ -159,6 +211,7 @@ export const Panel = (props: PanelProps) => {
             {...leftProps}
             class={panelStyle()}
             data-ytmd-sub-panel={true}
+            onKeyDown={handleKeyDown}
             ref={setPanel}
             style={{
               '--offset-x': `${position.x}px`,
@@ -166,6 +219,7 @@ export const Panel = (props: PanelProps) => {
               '--origin-x': originX(),
               '--origin-y': originY(),
             }}
+            tabIndex={-1}
           >
             {elements.children}
           </ul>

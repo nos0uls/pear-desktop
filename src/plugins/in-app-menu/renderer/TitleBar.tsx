@@ -122,6 +122,7 @@ const PanelRenderer = (props: PanelRendererProps) => {
               <PanelItem
                 chip={subItem().sublabel}
                 commandId={subItem().commandId}
+                enabled={subItem().enabled}
                 name={subItem().label}
                 onClick={() => props.onClick?.(subItem().commandId)}
                 toolTip={subItem().toolTip}
@@ -132,6 +133,7 @@ const PanelRenderer = (props: PanelRendererProps) => {
               <PanelItem
                 chip={subItem().sublabel}
                 commandId={subItem().commandId}
+                enabled={subItem().enabled}
                 level={[...(props.level ?? []), subItem().commandId]}
                 name={subItem().label}
                 toolTip={subItem().toolTip}
@@ -149,6 +151,7 @@ const PanelRenderer = (props: PanelRendererProps) => {
                 checked={subItem().checked}
                 chip={subItem().sublabel}
                 commandId={subItem().commandId}
+                enabled={subItem().enabled}
                 name={subItem().label}
                 onChange={() => props.onClick?.(subItem().commandId)}
                 toolTip={subItem().toolTip}
@@ -160,6 +163,7 @@ const PanelRenderer = (props: PanelRendererProps) => {
                 checked={subItem().checked}
                 chip={subItem().sublabel}
                 commandId={subItem().commandId}
+                enabled={subItem().enabled}
                 name={subItem().label}
                 onChange={() =>
                   props.onClick?.(subItem().commandId, radioGroup())
@@ -249,6 +253,9 @@ export const TitleBar = (props: TitleBarProps) => {
     const menuData = menu();
     if (!menuData) return;
 
+    // leaf item activated: close the whole menu popup
+    setOpenTarget(null);
+
     if (Array.isArray(radioGroup)) {
       let newMenu = menuData;
       for (const item of radioGroup) {
@@ -266,6 +273,33 @@ export const TitleBar = (props: TitleBarProps) => {
     setMouseY(e.clientY);
   };
 
+  const isEditableEvent = (e: KeyboardEvent) => {
+    const target = e.composedPath()[0] ?? e.target;
+    return (
+      target instanceof HTMLElement &&
+      (target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.isContentEditable)
+    );
+  };
+
+  const hotkeyListener = (e: KeyboardEvent) => {
+    if (e.key === 'Escape') {
+      // Close any open menu panel; don't swallow the key for the app otherwise
+      if (openTarget()) {
+        e.preventDefault();
+        setOpenTarget(null);
+      }
+      return;
+    }
+
+    // '`' toggles the menu bar — but let it reach text fields
+    if (e.key !== '`' || isEditableEvent(e)) return;
+
+    e.preventDefault();
+    setCollapsed(!collapsed());
+  };
+
   onMount(() => {
     props.ipc.on('close-all-in-app-menu-panel', async () => {
       setIgnoreTransition(true);
@@ -280,10 +314,6 @@ export const TitleBar = (props: TitleBarProps) => {
       setMenu(data() ?? null);
       setIgnoreTransition(false);
     });
-    props.ipc.on('toggle-in-app-menu', () => {
-      setCollapsed(!collapsed());
-    });
-
     props.ipc.on('window-maximize', refetchMaximize);
     props.ipc.on('window-unmaximize', refetchMaximize);
 
@@ -302,6 +332,7 @@ export const TitleBar = (props: TitleBarProps) => {
 
     // tracking mouse position
     window.addEventListener('mousemove', listener);
+    window.addEventListener('keydown', hotkeyListener);
     const ytmusicAppLayout = document.querySelector<HTMLElement>('#layout');
     ytmusicAppLayout?.addEventListener('scroll', () => {
       const scrollValue = ytmusicAppLayout.scrollTop;
@@ -321,6 +352,7 @@ export const TitleBar = (props: TitleBarProps) => {
 
   onCleanup(() => {
     window.removeEventListener('mousemove', listener);
+    window.removeEventListener('keydown', hotkeyListener);
   });
 
   return (
@@ -382,9 +414,10 @@ export const TitleBar = (props: TitleBarProps) => {
           const index = Number(element.getAttribute('data-index') ?? 0);
           const length = Number(element.getAttribute('data-length') ?? 1);
 
+          const transitionDelay = (length - index) * 0.025;
           (element as HTMLElement).style.setProperty(
             'transition-delay',
-            `${(length * 0.025) - (index * 0.025)}s`,
+            `${transitionDelay}s`,
           );
         }}
       >
@@ -411,18 +444,25 @@ export const TitleBar = (props: TitleBarProps) => {
                     onClick={handleClick}
                     ref={setAnchor}
                     selected={openTarget() === anchor()}
+                    tabIndex={-1}
                     text={item().label}
                   />
                   <Panel
                     anchor={anchor()}
                     offset={{ mainAxis: 8 }}
+                    onClose={() => {
+                      setOpenTarget(null);
+                      anchor()?.focus();
+                    }}
                     open={openTarget() === anchor()}
                     placement={'bottom-start'}
                   >
-                    <PanelRenderer
-                      items={item().submenu?.items ?? []}
-                      onClick={handleItemClick}
-                    />
+                    <Show when={openTarget() === anchor()}>
+                      <PanelRenderer
+                        items={item().submenu?.items ?? []}
+                        onClick={handleItemClick}
+                      />
+                    </Show>
                   </Panel>
                 </>
               );
