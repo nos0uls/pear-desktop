@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, Show } from 'solid-js';
+import { createEffect, createSignal, Show } from 'solid-js';
 
 import { config } from '../renderer';
 import {
@@ -14,13 +14,18 @@ interface PlainLyricsProps {
 
 export const PlainLyrics = (props: PlainLyricsProps) => {
   const [romanization, setRomanization] = createSignal('');
-  const text = createMemo(() => {
-    let line = props.line;
+  const [text, setText] = createSignal(props.line);
+  createEffect(() => {
+    const line = props.line;
     const convertChineseText = config()?.convertChineseCharacter;
-    if (convertChineseText && convertChineseText !== 'disabled') {
-      line = convertChineseCharacter(line, convertChineseText);
+    if (!convertChineseText || convertChineseText === 'disabled') {
+      setText(line);
+      return;
     }
-    return line;
+    convertChineseCharacter(line, convertChineseText).then(
+      (converted) => setText(converted),
+      () => setText(line),
+    );
   });
 
   createEffect(() => {

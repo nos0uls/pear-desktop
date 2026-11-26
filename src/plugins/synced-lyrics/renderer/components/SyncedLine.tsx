@@ -84,13 +84,18 @@ const EmptyLine = (props: SyncedLineProps) => {
 };
 
 export const SyncedLine = (props: SyncedLineProps) => {
-  const text = createMemo(() => {
-    let line = props.line.text;
+  const [text, setText] = createSignal(props.line.text.trim());
+  createEffect(() => {
+    const line = props.line.text;
     const convertChineseText = config()?.convertChineseCharacter;
-    if (convertChineseText && convertChineseText !== 'disabled') {
-      line = convertChineseCharacter(line, convertChineseText);
+    if (!convertChineseText || convertChineseText === 'disabled') {
+      setText(line.trim());
+      return;
     }
-    return line.trim();
+    convertChineseCharacter(line, convertChineseText).then(
+      (converted) => setText(converted.trim()),
+      () => setText(line.trim()),
+    );
   });
 
   const [romanization, setRomanization] = createSignal('');

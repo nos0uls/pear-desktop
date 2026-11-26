@@ -1,5 +1,8 @@
 import { deepmerge } from 'deepmerge-ts';
-import { rendererPlugins } from 'virtual:plugins';
+import {
+  rendererPluginDefaultEnabled,
+  rendererPluginLoaders,
+} from 'virtual:plugins';
 
 import { t } from '@/i18n';
 import { LoggerPrefix, startPlugin, stopPlugin } from '@/utils';
@@ -108,7 +111,7 @@ export const forceUnloadRendererPlugin = async (id: string) => {
 };
 
 export const forceLoadRendererPlugin = async (id: string) => {
-  const plugin = (await rendererPlugins())[id];
+  const plugin = await rendererPluginLoaders[id]?.();
   if (!plugin) return;
 
   const hasEvaled = await startPlugin(id, plugin, {
@@ -164,15 +167,30 @@ export const loadAllRendererPlugins = async () => {
   const pluginConfigs = window.mainConfig.plugins.getPlugins();
   const queue: Promise<void>[] = [];
 
-  for (const [pluginId, pluginDef] of Object.entries(await rendererPlugins())) {
-    const config = deepmerge(pluginDef.config, pluginConfigs[pluginId] ?? {});
+  for (const pluginId of Object.keys(rendererPluginLoaders)) {
+    // Fast path: the user's explicit setting wins; otherwise the build-time
+    // extracted default decides — without importing the plugin's chunk.
+    let enabled =
+      pluginConfigs[pluginId]?.enabled ??
+      rendererPluginDefaultEnabled[pluginId];
 
-    if (config.enabled) {
+    if (enabled === undefined) {
+      // Extraction failed (non-literal `enabled`) — fall back to importing
+      // the module and reading its real config
+      const plugin = await rendererPluginLoaders[pluginId]?.();
+      if (!plugin) continue;
+
+      const config = deepmerge(
+        plugin.config ?? { enabled: false },
+        pluginConfigs[pluginId] ?? {},
+      );
+      enabled = config.enabled;
+    }
+
+    if (enabled) {
       queue.push(forceLoadRendererPlugin(pluginId));
-    } else {
-      if (loadedPluginMap[pluginId]) {
-        queue.push(forceUnloadRendererPlugin(pluginId));
-      }
+    } else if (loadedPluginMap[pluginId]) {
+      queue.push(forceUnloadRendererPlugin(pluginId));
     }
   }
 

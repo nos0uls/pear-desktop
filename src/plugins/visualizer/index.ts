@@ -2,12 +2,25 @@ import { t } from '@/i18n';
 import { createPlugin } from '@/utils';
 
 import emptyStyle from './empty-player.css?inline';
-import {
-  ButterchurnVisualizer as butterchurn,
-  VudioVisualizer as vudio,
-  WaveVisualizer as wave,
-} from './visualizers';
 import { type Visualizer } from './visualizers/visualizer';
+
+// The visualizer engines are heavy (butterchurn + presets alone are ~1MB) and
+// this plugin is disabled by default — load the selected engine's chunk only
+// when a visualizer is actually created, not at app startup
+const visualizerLoaders = {
+  butterchurn: () => import('./visualizers/butterchurn').then((m) => m.default),
+  vudio: () => import('./visualizers/vudio').then((m) => m.default),
+  wave: () => import('./visualizers/wave').then((m) => m.default),
+} as const;
+
+type VisualizerConstructor = new (
+  audioContext: AudioContext,
+  audioSource: MediaElementAudioSourceNode,
+  canvas: HTMLCanvasElement,
+  audioNode: GainNode,
+  stream: MediaStream,
+  config: VisualizerPluginConfig,
+) => Visualizer;
 
 type WaveColor = {
   gradient: string[];
@@ -165,7 +178,7 @@ export default createPlugin({
       audioCanPlayListener: null,
     } as RenderProps,
 
-    createVisualizer(
+    async createVisualizer(
       this: { props: RenderProps },
       config: VisualizerPluginConfig,
     ) {
@@ -204,14 +217,19 @@ export default createPlugin({
       this.props.audioSource.connect(gainNode);
       this.props.gainNode = gainNode;
 
-      let visualizerType: {
-        new (...args: ConstructorParameters<typeof vudio>): Visualizer;
-      } = vudio;
-      if (config.type === 'wave') {
-        visualizerType = wave;
-      } else if (config.type === 'butterchurn') {
-        visualizerType = butterchurn;
+      let visualizerType: VisualizerConstructor;
+      try {
+        visualizerType = (await visualizerLoaders[
+          config.type
+        ]()) as VisualizerConstructor;
+      } catch (error) {
+        console.error(
+          '[YTMusic] [visualizer] failed to load visualizer engine chunk:',
+          error,
+        );
+        return;
       }
+
       this.props.visualizerInstance = new visualizerType(
         this.props.audioContext,
         this.props.audioSource,
@@ -237,14 +255,23 @@ export default createPlugin({
     },
 
     onConfigChange(newConfig) {
-      this.createVisualizer(newConfig);
+      this.createVisualizer(newConfig).catch((error: unknown) =>
+        console.error('[YTMusic] [visualizer] createVisualizer failed:', error),
+      );
     },
 
     onPlayerApiReady(_, { getConfig }) {
       this.props.audioCanPlayListener = async (e: CustomEvent<Compressor>) => {
         this.props.audioContext = e.detail.audioContext;
         this.props.audioSource = e.detail.audioSource;
-        this.createVisualizer(await getConfig());
+        try {
+          await this.createVisualizer(await getConfig());
+        } catch (error) {
+          console.error(
+            '[YTMusic] [visualizer] createVisualizer failed:',
+            error,
+          );
+        }
       };
       document.addEventListener(
         'peard:audio-can-play',

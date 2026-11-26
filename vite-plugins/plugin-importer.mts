@@ -1,14 +1,115 @@
+import { readFileSync } from 'node:fs';
 import { basename, resolve, extname, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { globSync } from 'glob';
-import { Project } from 'ts-morph';
+import {
+  Node,
+  Project,
+  SyntaxKind,
+  type ObjectLiteralExpression,
+} from 'ts-morph';
 
 // HACK: DO NOT USE @ ALIAS IN THIS FILE, IT WILL CAUSE PROBLEMS
 import { Platform } from '../src/types/plugins';
 
 const kebabToCamel = (text: string) =>
   text.replace(/-(\w)/g, (_, letter: string) => letter.toUpperCase());
+
+// Extracts the `config.enabled` boolean literal from a plugin's default
+// export at build time, so the renderer can decide whether to lazy-load a
+// plugin without evaluating its module. Returns null when the value is
+// absent or not a boolean literal — callers must fall back to loading the
+// module to find out.
+const extractDefaultEnabled = (path: string): boolean | null => {
+  let src: ReturnType<typeof globalProject.createSourceFile>;
+  try {
+    src = globalProject.createSourceFile(
+      '_pe' + basename(path),
+      readFileSync(path, 'utf8'),
+      { overwrite: true },
+    );
+  } catch {
+    return null;
+  }
+
+  // Locate the plugin definition: `export default createPlugin({...})`
+  // or a bare `export default {...}`
+  let objExpr: ObjectLiteralExpression | undefined;
+  const exportAssignment = src.getExportAssignment(
+    (ea) => !ea.isExportEquals(),
+  );
+  const expression = exportAssignment?.getExpression();
+  if (expression) {
+    if (expression.getKind() === SyntaxKind.ObjectLiteralExpression) {
+      objExpr = expression.asKindOrThrow(SyntaxKind.ObjectLiteralExpression);
+    } else if (expression.getKind() === SyntaxKind.CallExpression) {
+      const callExpr = expression.asKindOrThrow(SyntaxKind.CallExpression);
+      const arg = callExpr.getArguments()[0];
+      if (
+        callExpr.getArguments().length === 1 &&
+        arg?.getKind() === SyntaxKind.ObjectLiteralExpression
+      ) {
+        objExpr = arg.asKindOrThrow(SyntaxKind.ObjectLiteralExpression);
+      }
+    }
+  }
+  // No exportable plugin object → can't tell without loading
+  if (!objExpr) return null;
+
+  const unwrap = (expr: import('ts-morph').Expression | undefined) => {
+    let current = expr;
+    while (
+      current &&
+      (Node.isAsExpression(current) ||
+        Node.isSatisfiesExpression(current) ||
+        Node.isParenthesizedExpression(current))
+    ) {
+      current = current.getExpression() as typeof current;
+    }
+    return current;
+  };
+
+  for (const prop of objExpr.getProperties()) {
+    if (prop.getKind() !== SyntaxKind.PropertyAssignment) continue;
+    const assignment = prop.asKindOrThrow(SyntaxKind.PropertyAssignment);
+    if (assignment.getName() !== 'config') continue;
+
+    let configInit = unwrap(assignment.getInitializer());
+    // `config: defaultConfig` — resolve a same-file variable reference
+    if (configInit && Node.isIdentifier(configInit)) {
+      const decl = src.getVariableDeclaration(configInit.getText());
+      configInit = decl ? unwrap(decl.getInitializer()) : undefined;
+    }
+    const configObj =
+      configInit?.getKind() === SyntaxKind.ObjectLiteralExpression
+        ? configInit.asKindOrThrow(SyntaxKind.ObjectLiteralExpression)
+        : undefined;
+    // A non-literal config can't be analyzed statically
+    if (!configObj) return null;
+
+    for (const configProp of configObj.getProperties()) {
+      if (configProp.getKind() !== SyntaxKind.PropertyAssignment) continue;
+      const configAssignment = configProp.asKindOrThrow(
+        SyntaxKind.PropertyAssignment,
+      );
+      if (configAssignment.getName() !== 'enabled') continue;
+
+      const init = configAssignment.getInitializer()?.getText();
+      if (init === 'true') return true;
+      if (init === 'false') return false;
+      // enabled present but not a boolean literal — must load to decide
+      return null;
+    }
+
+    // config without an `enabled` key is a typing violation; treat as
+    // disabled, matching the `{ enabled: false }` fallbacks everywhere
+    return false;
+  }
+
+  // No config at all → the deepmerge fallbacks make it disabled by default
+  return false;
+};
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const globalProject = new Project({
@@ -128,6 +229,35 @@ export const pluginVirtualModuleGenerator = (
       writer.writeLine('  return await promise;');
       writer.writeLine('};');
       writer.blankLine();
+
+      if (mode === 'renderer') {
+        // Per-plugin lazy loaders: import only the requested plugin's
+        // chunk. Null is returned for plugins without a renderer
+        // implementation or for the wrong platform, mirroring the
+        // filtering that rendererPlugins() applies.
+        writer.writeLine('export const rendererPluginLoaders = {');
+        for (const { name } of plugins) {
+          const camel = kebabToCamel(name);
+          writer.writeLine(
+            `  '${name}': async () => { const plg = await ${camel}Plugin(); return plg['renderer'] && supportsPlatform(plg) ? plg : null; },`,
+          );
+        }
+        writer.writeLine('};');
+        writer.blankLine();
+
+        // Build-time extracted `config.enabled` defaults. Plugins missing
+        // here must be loaded to determine their real default.
+        writer.writeLine('export const rendererPluginDefaultEnabled = {');
+        for (const { name, path } of plugins) {
+          const absolutePath = resolve(srcPath, '..', path).replace(/\\/g, '/');
+          const enabled = extractDefaultEnabled(absolutePath);
+          if (enabled !== null) {
+            writer.writeLine(`  '${name}': ${enabled},`);
+          }
+        }
+        writer.writeLine('};');
+        writer.blankLine();
+      }
     },
     { overwrite: true },
   );
@@ -138,9 +268,11 @@ export const pluginVirtualModuleGenerator = (
 function supportsPlatform({ platform }: { platform: string }) {
   if (typeof platform !== 'number') return true;
 
-  const is = (globalThis as typeof globalThis & {
-    electronIs: typeof import('electron-is');
-  }).electronIs;
+  const is = (
+    globalThis as typeof globalThis & {
+      electronIs: typeof import('electron-is');
+    }
+  ).electronIs;
 
   if (is.windows()) return (platform & Platform.Windows) !== 0;
   if (is.macOS()) return (platform & Platform.macOS) !== 0;

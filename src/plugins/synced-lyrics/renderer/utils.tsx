@@ -1,13 +1,4 @@
-import { romanize as romanizeThaiFrag } from '@dehoist/romanize-thai';
-import Sanscript from '@indic-transliteration/sanscript';
-import { sify, tify } from 'chinese-conv';
-import { romanize as esHangulRomanize } from 'es-hangul';
-import hanja from 'hanja';
-import Kuroshiro from 'kuroshiro';
-import KuromojiAnalyzer from 'kuroshiro-analyzer-kuromoji';
-import { pinyin } from 'pinyin-pro';
 import { render } from 'solid-js/web';
-import { detect } from 'tinyld';
 
 import { getSongInfo } from '@/providers/song-info-front';
 import { waitForElement } from '@/utils/wait-for-element';
@@ -98,11 +89,13 @@ export const canonicalize = (text: string) => {
   );
 };
 
-export const convertChineseCharacter = (
+export const convertChineseCharacter = async (
   text: string,
   mode: 'simplifiedToTraditional' | 'traditionalToSimplified',
 ) => {
   if (!hasChinese([text])) return text;
+
+  const { sify, tify } = await import('chinese-conv');
 
   switch (mode) {
     case 'simplifiedToTraditional':
@@ -174,6 +167,12 @@ function lazyRetry<T>(factory: () => Promise<T>) {
 }
 
 const kuroshiro = lazyRetry(async () => {
+  const [{ default: Kuroshiro }, { default: KuromojiAnalyzer }] =
+    await Promise.all([
+      import('kuroshiro'),
+      import('kuroshiro-analyzer-kuromoji'),
+    ]);
+
   const _kuroshiro = new Kuroshiro();
   await _kuroshiro.init(
     new KuromojiAnalyzer({
@@ -183,10 +182,12 @@ const kuroshiro = lazyRetry(async () => {
   return _kuroshiro;
 });
 
+// Hiragana + katakana blocks — inlined so the kuroshiro library itself
+// can stay lazily imported (same test as Kuroshiro.Util.hasKana)
+const kanaRegex = /[぀-ゟ゠-ヿ]/u;
+
 const hasJapanese = (lines: string[]) =>
-  lines.some(
-    (line) => Kuroshiro.Util.hasKana(line) || shinjitaiRegex.test(line),
-  );
+  lines.some((line) => kanaRegex.test(line) || shinjitaiRegex.test(line));
 
 // tests for Hangul characters, sufficient for our use case
 const hasKorean = (lines: string[]) =>
@@ -211,10 +212,14 @@ export const romanizeJapanese = async (line: string) =>
     mode: 'spaced',
   }) ?? line;
 
-export const romanizeHangul = (line: string) =>
-  esHangulRomanize(hanja.translate(line, 'SUBSTITUTION'));
+export const romanizeHangul = async (line: string) => {
+  const [{ romanize: esHangulRomanize }, { default: hanja }] =
+    await Promise.all([import('es-hangul'), import('hanja')]);
+  return esHangulRomanize(hanja.translate(line, 'SUBSTITUTION'));
+};
 
-export const romanizeChinese = (line: string) => {
+export const romanizeChinese = async (line: string) => {
+  const { pinyin } = await import('pinyin-pro');
   return line.replaceAll(/[\u4E00-\u9FFF]+/g, (match) => {
     return pinyin(match, { separator: ' ' });
   });
@@ -224,7 +229,9 @@ const thaiSegmenter = Intl.Segmenter.supportedLocalesOf('th').includes('th')
   ? new Intl.Segmenter('th', { granularity: 'word' })
   : null;
 
-export const romanizeThai = (line: string) => {
+export const romanizeThai = async (line: string) => {
+  const { romanize: romanizeThaiFrag } = await import('@dehoist/romanize-thai');
+
   if (!thaiSegmenter) return romanizeThaiFrag(line);
 
   const segments = Array.from(thaiSegmenter.segment(line));
@@ -240,8 +247,15 @@ export const romanizeThai = (line: string) => {
   return latin;
 };
 
-export const romanizeBengali = (line: string) => {
+const sanscript = lazyRetry(async () => {
+  const { default: Sanscript } =
+    await import('@indic-transliteration/sanscript');
+  return Sanscript;
+});
+
+export const romanizeBengali = async (line: string) => {
   try {
+    const Sanscript = await sanscript.get();
     let out = Sanscript.t(line, 'bengali', 'iast');
     out = out.normalize('NFD');
     out = out.replace(/[\u0300-\u036f]/g, '');
@@ -252,8 +266,9 @@ export const romanizeBengali = (line: string) => {
   }
 };
 
-export const romanizeHindi = (line: string) => {
+export const romanizeHindi = async (line: string) => {
   try {
+    const Sanscript = await sanscript.get();
     let out = Sanscript.t(line, 'devanagari', 'iast');
     out = out.normalize('NFD').replace(/[\u0300-\u036f]/g, ''); // strip accents
     return out.replace(/[^a-zA-Z\s]/g, '') || line; // remove any remaining symbols
@@ -292,6 +307,7 @@ export const romanize = (line: string): Promise<string> => {
 };
 
 const romanizeUncached = async (line: string) => {
+  const { detect } = await import('tinyld');
   const lang = detect(line);
 
   const handler = handlers[lang];
@@ -301,11 +317,11 @@ const romanizeUncached = async (line: string) => {
 
   // fallback
   if (hasJapanese([line])) line = await romanizeJapanese(line);
-  if (hasKorean([line])) line = romanizeHangul(line);
-  if (hasChinese([line])) line = romanizeChinese(line);
-  if (hasThai([line])) line = romanizeThai(line);
-  if (hasBengali([line])) line = romanizeBengali(line);
-  if (hasHindi([line])) line = romanizeHindi(line);
+  if (hasKorean([line])) line = await romanizeHangul(line);
+  if (hasChinese([line])) line = await romanizeChinese(line);
+  if (hasThai([line])) line = await romanizeThai(line);
+  if (hasBengali([line])) line = await romanizeBengali(line);
+  if (hasHindi([line])) line = await romanizeHindi(line);
 
   return line;
 };

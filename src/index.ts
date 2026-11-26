@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import url from 'node:url';
 
@@ -104,6 +103,7 @@ protocol.registerSchemesAsPrivileged([
       standard: true,
       secure: true,
       supportFetchAPI: true,
+      corsEnabled: true,
       stream: true,
       codeCache: true,
     },
@@ -199,24 +199,20 @@ const mark = (label: string) => {
   console.log(LoggerPrefix, `[startup] ${label}: +${Date.now() - startupT0}ms`);
 };
 
-// Locates the built renderer bundle served over the `peard` scheme — the
-// filename may carry a content hash, so resolve the single *.iife.js in
-// dist/renderer once and cache it
-let rendererScriptPath: string | undefined;
-const resolveRendererScriptPath = (): string => {
-  if (!rendererScriptPath) {
-    const rendererDir = path.join(__dirname, '..', 'renderer');
-    const bundles = fs
-      .readdirSync(rendererDir)
-      .filter((file) => file.endsWith('.iife.js'));
-    if (bundles.length !== 1) {
-      throw new Error(
-        `Expected exactly one *.iife.js renderer bundle in ${rendererDir}, found ${bundles.length}: ${bundles.join(', ')}`,
-      );
-    }
-    rendererScriptPath = path.join(rendererDir, bundles[0]);
-  }
-  return rendererScriptPath;
+// The ES module build emits a fixed entry name; lazy chunks (locales, heavy
+// plugin dependencies) live next to it with content hashes
+const rendererDir = (): string => path.join(__dirname, '..', 'renderer');
+
+const MIME_TYPES: Record<string, string> = {
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.svg': 'image/svg+xml',
+  '.woff2': 'font/woff2',
 };
 
 let icon = 'assets/icon.png';
@@ -879,34 +875,49 @@ app
     // Session-level hook — register once, not per created window
     removeContentSecurityPolicy();
 
-    // Serves the built renderer bundle to the <script> tag the preload
-    // injects in production — async fetch + V8 code cache instead of a
-    // 6MB synchronous IPC string + eval
+    // Serves the built renderer bundle and its lazy chunks to the <script>
+    // tag the preload injects in production — async fetch + V8 code cache
+    // instead of a 6MB synchronous IPC string + eval.
+    // ACAO:* is required because module/chunk fetches use CORS mode and the
+    // page origin (https://music.youtube.com) is cross-origin to peard://app
     protocol.handle('peard', async (request) => {
       const requestUrl = URL.parse(request.url);
-      if (
-        requestUrl?.hostname === 'app' &&
-        requestUrl.pathname === '/youtube-music.iife.js'
-      ) {
-        try {
-          const response = await net.fetch(
-            url.pathToFileURL(resolveRendererScriptPath()).toString(),
-          );
-          return new Response(response.body, {
-            headers: { 'Content-Type': 'text/javascript; charset=utf-8' },
-          });
-        } catch (error) {
-          console.error(
-            LoggerPrefix,
-            'Failed to serve renderer bundle over peard://',
-            error,
-          );
-          return new Response('Renderer bundle unavailable', {
-            status: 500,
-          });
-        }
+      if (requestUrl?.hostname !== 'app') {
+        return new Response('Not found', { status: 404 });
       }
-      return new Response('Not found', { status: 404 });
+
+      // Sanitize: decode the pathname and confine it to the renderer
+      // directory — no traversal outside dist/renderer
+      const pathname = decodeURIComponent(requestUrl.pathname);
+      const filePath = path.join(rendererDir(), pathname);
+      if (
+        !filePath.startsWith(rendererDir() + path.sep) ||
+        pathname.includes('\0')
+      ) {
+        return new Response('Not found', { status: 404 });
+      }
+
+      try {
+        const response = await net.fetch(
+          url.pathToFileURL(filePath).toString(),
+        );
+        const mime =
+          MIME_TYPES[path.extname(filePath).toLowerCase()] ??
+          'application/octet-stream';
+        return new Response(response.body, {
+          headers: {
+            'Content-Type': mime,
+            'Access-Control-Allow-Origin': '*',
+          },
+        });
+      } catch (error) {
+        console.error(
+          LoggerPrefix,
+          `Failed to serve ${pathname} over peard://`,
+          error,
+        );
+        return new Response('Renderer resource unavailable', { status: 500 });
+      }
     });
 
     if (!config.get('options.language')) {

@@ -6,6 +6,11 @@ declare module 'virtual:plugins' {
   export const mainPlugins: () => Promise<Record<string, Plugin>>;
   export const preloadPlugins: () => Promise<Record<string, Plugin>>;
   export const rendererPlugins: () => Promise<Record<string, Plugin>>;
+  export const rendererPluginLoaders: Record<
+    string,
+    () => Promise<Plugin | null>
+  >;
+  export const rendererPluginDefaultEnabled: Record<string, boolean>;
 
   export const allPlugins: () => Promise<
     Record<string, Omit<Plugin, 'backend' | 'preload' | 'renderer'>>

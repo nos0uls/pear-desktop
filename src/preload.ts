@@ -140,8 +140,11 @@ if (isWebPage && is.dev() && process.env.ELECTRON_RENDERER_URL) {
   // process, so the peard: origin is allowed.
   const insertBundleScript = () => {
     const script = document.createElement('script');
-    script.src = 'peard://app/youtube-music.iife.js';
-    script.async = false;
+    // type=module: the ES-format bundle statically imports shared chunks
+    // (rolldown-runtime), which classic scripts cannot do. Module scripts
+    // are always deferred-style, so `async = false` would be meaningless.
+    script.type = 'module';
+    script.src = 'peard://app/youtube-music.js';
     script.onload = () => {
       ipcRenderer.send('peard:startup-timing', {
         scriptLoadMs: (performance.now() - preloadT0).toFixed(1),
