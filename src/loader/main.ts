@@ -13,11 +13,28 @@ const loadedPluginMap: Record<
   string,
   PluginDef<unknown, unknown, unknown>
 > = {};
+const ipcListenerMap: Record<
+  string,
+  { event: string; listener: (event: unknown, ...args: unknown[]) => void }[]
+> = {};
+const ipcHandlerMap: Record<string, string[]> = {};
 
-const createContext = (
-  id: string,
-  win: BrowserWindow,
-): BackendContext<PluginConfig> => ({
+// The current main window — shared by all plugin contexts so that a window
+// recreation automatically retargets every plugin's `ctx.window`/`ipc.send`
+let activeWindow: BrowserWindow | null = null;
+
+const removeIpcListeners = (id: string) => {
+  ipcListenerMap[id]?.forEach(({ event, listener }) => {
+    ipcMain.removeListener(event, listener);
+  });
+  delete ipcListenerMap[id];
+  ipcHandlerMap[id]?.forEach((event) => {
+    ipcMain.removeHandler(event);
+  });
+  delete ipcHandlerMap[id];
+};
+
+const createContext = (id: string): BackendContext<PluginConfig> => ({
   getConfig: async () =>
     deepmerge(
       (await allPlugins())[id].config ?? { enabled: false },
@@ -33,45 +50,62 @@ const createContext = (
 
   ipc: {
     send: (event: string, ...args: unknown[]) => {
-      win.webContents.send(event, ...args);
+      if (activeWindow && !activeWindow.isDestroyed()) {
+        activeWindow.webContents.send(event, ...args);
+      }
     },
     handle: (event: string, listener: CallableFunction) => {
       // oxlint-disable-next-line typescript/no-unsafe-return,typescript/no-unsafe-call
       ipcMain.handle(event, (_, ...args: unknown[]) => listener(...args));
+      (ipcHandlerMap[id] ??= []).push(event);
     },
     on: (event: string, listener: CallableFunction) => {
-      ipcMain.on(event, (_, ...args: unknown[]) => {
+      const ipcListener = (_: unknown, ...args: unknown[]) => {
         // oxlint-disable-next-line typescript/no-unsafe-call
         listener(...args);
-      });
+      };
+      ipcMain.on(event, ipcListener);
+      (ipcListenerMap[id] ??= []).push({ event, listener: ipcListener });
+
+      return () => {
+        ipcMain.removeListener(event, ipcListener);
+        const list = ipcListenerMap[id];
+        const index = list?.findIndex((l) => l.listener === ipcListener) ?? -1;
+        if (index !== -1) list?.splice(index, 1);
+      };
     },
     removeHandler: (event: string) => {
       ipcMain.removeHandler(event);
+      ipcHandlerMap[id] = ipcHandlerMap[id]?.filter((e) => e !== event);
     },
   },
 
-  window: win,
+  get window() {
+    return activeWindow as BrowserWindow;
+  },
 });
 
 export const forceUnloadMainPlugin = async (
   id: string,
   win: BrowserWindow,
 ): Promise<void> => {
+  activeWindow = win;
+
   const plugin = loadedPluginMap[id];
   if (!plugin) return;
+
+  delete loadedPluginMap[id];
 
   try {
     const hasStopped = await stopPlugin(id, plugin, {
       ctx: 'backend',
-      context: createContext(id, win),
+      context: createContext(id),
     });
     if (
-      hasStopped ||
-      (hasStopped === null &&
-        typeof plugin.backend !== 'function' &&
-        plugin.backend)
+      hasStopped !== false ||
+      !plugin.backend ||
+      typeof plugin.backend === 'function'
     ) {
-      delete loadedPluginMap[id];
       console.log(
         LoggerPrefix,
         t('common.console.plugins.unloaded', { pluginName: id }),
@@ -91,6 +125,8 @@ export const forceUnloadMainPlugin = async (
     );
     console.trace(err);
     return Promise.reject(err as Error);
+  } finally {
+    removeIpcListeners(id);
   }
 };
 
@@ -98,13 +134,15 @@ export const forceLoadMainPlugin = async (
   id: string,
   win: BrowserWindow,
 ): Promise<void> => {
+  activeWindow = win;
+
   const plugin = (await mainPlugins())[id];
   if (!plugin) return;
 
   try {
     const hasStarted = await startPlugin(id, plugin, {
       ctx: 'backend',
-      context: createContext(id, win),
+      context: createContext(id),
     });
     if (
       hasStarted ||
@@ -114,6 +152,9 @@ export const forceLoadMainPlugin = async (
     ) {
       loadedPluginMap[id] = plugin;
     } else {
+      // The plugin isn't tracked as loaded — drop any ipc listeners its
+      // start() registered before failing so they can't fire as zombies
+      removeIpcListeners(id);
       const message = t('common.console.plugins.load-failed', {
         pluginName: id,
       });
@@ -121,6 +162,7 @@ export const forceLoadMainPlugin = async (
       return Promise.reject(new Error(message));
     }
   } catch (err) {
+    removeIpcListeners(id);
     console.error(
       LoggerPrefix,
       t('common.console.plugins.initialize-failed', { pluginName: id }),
@@ -132,13 +174,22 @@ export const forceLoadMainPlugin = async (
 
 export const loadAllMainPlugins = async (win: BrowserWindow) => {
   console.log(LoggerPrefix, t('common.console.plugins.load-all'));
+
+  // Retarget every existing plugin context to the new window
+  activeWindow = win;
+
   const pluginConfigs = config.plugins.getPlugins();
   const queue: Promise<void>[] = [];
 
   for (const [plugin, pluginDef] of Object.entries(await mainPlugins())) {
     const config = deepmerge(pluginDef.config, pluginConfigs[plugin] ?? {});
+    // Already-loaded plugins keep their registrations — re-running start()
+    // would throw on duplicate ipcMain.handle and then strip the original
+    // handlers via the failed-start cleanup
     if (config.enabled) {
-      queue.push(forceLoadMainPlugin(plugin, win));
+      if (!loadedPluginMap[plugin]) {
+        queue.push(forceLoadMainPlugin(plugin, win));
+      }
     } else if (loadedPluginMap[plugin]) {
       queue.push(forceUnloadMainPlugin(plugin, win));
     }

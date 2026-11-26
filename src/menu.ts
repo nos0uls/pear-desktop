@@ -10,7 +10,7 @@ import {
 } from 'electron';
 import is from 'electron-is';
 import { satisfies } from 'semver';
-import { languageResources } from 'virtual:i18n';
+import { languageCodes, languageNames } from 'virtual:i18n';
 import { allPlugins } from 'virtual:plugins';
 
 import { APPLICATION_NAME, setLanguage, t } from '@/i18n';
@@ -25,16 +25,16 @@ import packageJson from '../package.json';
 
 export type MenuTemplate = Electron.MenuItemConstructorOptions[];
 
-// True only if in-app-menu was loaded on launch
-const inAppMenuActive = await config.plugins.isEnabled('in-app-menu');
+// The plugin can be toggled at runtime — evaluate on every menu build
+const isInAppMenuActive = () => config.plugins.isEnabled('in-app-menu');
 
 const pluginEnabledMenu = async (
   plugin: string,
   label = '',
-  description?: string ,
+  description?: string,
   isNew = false,
   hasSubmenu = false,
-  refreshMenu?: (() => void) ,
+  refreshMenu?: () => void,
 ): Promise<Electron.MenuItemConstructorOptions> => ({
   label: label || plugin,
   sublabel: isNew ? t('main.menu.plugins.new') : undefined,
@@ -54,10 +54,30 @@ const pluginEnabledMenu = async (
   },
 });
 
+// Coalesce bursts of refresh calls (config watchers fire per changed key):
+// at most one rebuild in flight plus exactly one trailing rebuild
+let refreshInFlight = false;
+let refreshQueued = false;
 export const refreshMenu = async (win: BrowserWindow) => {
-  await setApplicationMenu(win);
-  if (inAppMenuActive) {
-    win.webContents.send('refresh-in-app-menu');
+  // A destroyed window can reach this path (macOS keeps the app menu alive
+  // with no windows) — building the template touches win.webContents
+  if (win.isDestroyed()) return;
+  if (refreshInFlight) {
+    refreshQueued = true;
+    return;
+  }
+
+  refreshInFlight = true;
+  try {
+    do {
+      refreshQueued = false;
+      await setApplicationMenu(win);
+      if (!win.isDestroyed() && (await isInAppMenuActive())) {
+        win.webContents.send('refresh-in-app-menu');
+      }
+    } while (refreshQueued && !win.isDestroyed());
+  } finally {
+    refreshInFlight = false;
   }
 };
 
@@ -147,8 +167,7 @@ export const mainMenuTemplate = async (
       }),
   );
 
-  const langResources = await languageResources();
-  const availableLanguages = Object.keys(langResources);
+  const availableLanguages = languageCodes;
 
   return [
     {
@@ -370,12 +389,13 @@ export const mainMenuTemplate = async (
         {
           label: t('main.menu.options.submenu.single-instance-lock'),
           type: 'checkbox',
-          checked: true,
+          checked: app.hasSingleInstanceLock(),
           click(item: MenuItem) {
             if (!item.checked && app.hasSingleInstanceLock()) {
               app.releaseSingleInstanceLock();
             } else if (item.checked && !app.hasSingleInstanceLock()) {
-              app.requestSingleInstanceLock();
+              // Revert the checkbox if another instance already holds the lock
+              item.checked = app.requestSingleInstanceLock();
             }
           },
         },
@@ -494,8 +514,8 @@ export const mainMenuTemplate = async (
             availableLanguages
               .map(
                 (lang): Electron.MenuItemConstructorOptions => ({
-                  label: `${langResources[lang].translation.language?.name ?? 'Unknown'} (${langResources[lang].translation.language?.['local-name'] ?? 'Unknown'})`,
-                  type: 'checkbox',
+                  label: `${languageNames[lang]?.name ?? 'Unknown'} (${languageNames[lang]?.localName ?? 'Unknown'})`,
+                  type: 'radio',
                   checked: (config.get('options.language') ?? 'en') === lang,
                   click() {
                     config.setMenuOption('options.language', lang);

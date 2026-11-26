@@ -1,5 +1,6 @@
 import { deepmerge } from 'deepmerge-ts';
-import { allPlugins, preloadPlugins } from 'virtual:plugins';
+import { ipcRenderer } from 'electron';
+import { preloadPlugins } from 'virtual:plugins';
 
 import * as config from '@/config';
 import { t } from '@/i18n';
@@ -12,18 +13,13 @@ const loadedPluginMap: Record<
   string,
   PluginDef<unknown, unknown, unknown>
 > = {};
+// Config reads/writes go through the main process: this bundled store copy
+// would clobber concurrent main-process writes to config.json
 const createContext = (id: string): PreloadContext<PluginConfig> => ({
-  getConfig: async () =>
-    deepmerge(
-      (await allPlugins())[id].config ?? { enabled: false },
-      config.get(`plugins.${id}`) ?? {},
-    ) as PluginConfig,
+  getConfig: () =>
+    ipcRenderer.invoke('peard:get-config', id) as Promise<PluginConfig>,
   setConfig: async (newConfig) => {
-    config.setPartial(
-      `plugins.${id}`,
-      newConfig,
-      (await allPlugins())[id].config,
-    );
+    await ipcRenderer.invoke('peard:set-config', id, newConfig);
   },
 });
 
@@ -85,7 +81,7 @@ export const loadAllPreloadPlugins = async () => {
 
   for (const [pluginId, pluginDef] of Object.entries(await preloadPlugins())) {
     const config = deepmerge(
-      pluginDef.config ?? { enable: false },
+      pluginDef.config ?? { enabled: false },
       pluginConfigs[pluginId] ?? {},
     );
 

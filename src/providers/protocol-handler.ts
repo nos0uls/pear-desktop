@@ -21,6 +21,10 @@ export function setupProtocolHandler(win: BrowserWindow) {
   const songControls = getSongControls(win);
 
   protocolHandler = ((cmd: keyof typeof songControls, ...args) => {
+    if (win.isDestroyed()) {
+      return;
+    }
+
     if (Object.keys(songControls).includes(cmd)) {
       // @ts-expect-error: cmd is a key of songControls
       songControls[cmd](...args);

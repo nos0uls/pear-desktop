@@ -21,7 +21,13 @@ declare global {
   interface Window {
     trustedTypes?: typeof trustedTypes;
     ipcRenderer: typeof electronIpcRenderer;
-    mainConfig: typeof config;
+    mainConfig: {
+      get: typeof config.get;
+      plugins: {
+        getPlugins: typeof config.plugins.getPlugins;
+        isEnabled: typeof config.plugins.isEnabled;
+      };
+    };
     electronIs: typeof is;
     ELECTRON_RENDERER_URL: string | undefined;
     /**

@@ -45,8 +45,16 @@ export interface SongInfo {
   tags?: string[];
 }
 
+const imageCache = new Map<string, Electron.NativeImage>();
+const IMAGE_CACHE_MAX = 50;
+
 // Grab the native image using the src
 export const getImage = async (src: string): Promise<Electron.NativeImage> => {
+  const cached = imageCache.get(src);
+  if (cached) {
+    return cached;
+  }
+
   const result = await net.fetch(src);
   const output = nativeImage.createFromBuffer(
     Buffer.from(await result.arrayBuffer()),
@@ -56,12 +64,17 @@ export const getImage = async (src: string): Promise<Electron.NativeImage> => {
     return getImage(src.slice(0, src.lastIndexOf('.jpg') + 4));
   }
 
+  if (imageCache.size >= IMAGE_CACHE_MAX) {
+    imageCache.delete(imageCache.keys().next().value!);
+  }
+  imageCache.set(src, output);
+
   return output;
 };
 
 const handleData = async (
   data: GetPlayerResponse,
-  win: Electron.BrowserWindow,
+  win: Electron.BrowserWindow | null,
 ): Promise<SongInfo | null> => {
   if (!data) {
     return null;
@@ -97,8 +110,11 @@ const handleData = async (
     if (microformat.pageOwnerDetails?.externalChannelId) {
       songInfo.artistUrl = `https://music.\u0079\u006f\u0075\u0074\u0075\u0062\u0065.com/channel/${microformat.pageOwnerDetails.externalChannelId}`;
     }
-    // Used for options.resumeOnStart
-    config.set('url', microformat.urlCanonical);
+    // Used for options.resumeOnStart — persist only when the option is on,
+    // each write serializes the whole store to disk
+    if (config.get('options.resumeOnStart')) {
+      config.set('url', microformat.urlCanonical);
+    }
     songInfo.alternativeTitle = microformat.linkAlternates.find(
       (link) => link.title,
     )?.title;
@@ -130,9 +146,9 @@ const handleData = async (
         songInfo.mediaType = MediaType.PodcastEpisode;
         // HACK: Podcast's participant is not the artist
         if (!config.get('options.usePodcastParticipantAsArtist')) {
-          songInfo.artist = cleanupName(
-            data.microformat.microformatDataRenderer.pageOwnerDetails.name,
-          );
+          const owner =
+            data.microformat?.microformatDataRenderer?.pageOwnerDetails?.name;
+          if (owner) songInfo.artist = cleanupName(owner);
         }
         break;
       default:
@@ -144,9 +160,9 @@ const handleData = async (
             ?.at(0)
             ?.params?.find((it) => it.key === 'ipcc')?.value ?? '1') != '0'
         ) {
-          songInfo.artist = cleanupName(
-            data.microformat.microformatDataRenderer.pageOwnerDetails.name,
-          );
+          const owner =
+            data.microformat?.microformatDataRenderer?.pageOwnerDetails?.name;
+          if (owner) songInfo.artist = cleanupName(owner);
         }
         break;
     }
@@ -154,16 +170,26 @@ const handleData = async (
     const thumbnails = videoDetails.thumbnail?.thumbnails;
     songInfo.imageSrc = thumbnails?.at(-1)?.url?.split('?')?.at(0);
 
-    if (
-      songInfo.imageSrc &&
-      !(await net.fetch(songInfo.imageSrc, { method: 'HEAD' })).ok
-    ) {
-      songInfo.imageSrc = thumbnails.at(-1)?.url;
+    // Try the stripped URL directly — an empty image means fallback needed,
+    // no extra HEAD request in the hot path
+    if (songInfo.imageSrc) {
+      songInfo.image = await getImage(songInfo.imageSrc);
+      if (songInfo.image.isEmpty()) {
+        songInfo.imageSrc = thumbnails?.at(-1)?.url;
+        if (songInfo.imageSrc) {
+          songInfo.image = await getImage(songInfo.imageSrc);
+        }
+      }
     }
 
-    if (songInfo.imageSrc) songInfo.image = await getImage(songInfo.imageSrc);
-
-    win.webContents.send('peard:update-song-info', songInfo);
+    // NativeImage is only used in main (notifications/touchbar) — no need to
+    // serialize the PNG buffer to the renderer
+    if (win && !win.isDestroyed()) {
+      win.webContents.send('peard:update-song-info', {
+        ...songInfo,
+        image: undefined,
+      });
+    }
   }
 
   return songInfo;
@@ -185,9 +211,27 @@ const callbacks: Set<SongInfoCallback> = new Set();
 // This function will allow plugins to register callback that will be triggered when data changes
 export const registerCallback = (callback: SongInfoCallback) => {
   callbacks.add(callback);
+  return () => {
+    callbacks.delete(callback);
+  };
 };
 
+// Resolved lazily inside the ipcMain listeners so the provider survives
+// window recreation (macOS activate, destroy) without stacking listeners
+let currentWindow: BrowserWindow | null = null;
+let providerRegistered = false;
+
 const registerProvider = (win: BrowserWindow) => {
+  currentWindow = win;
+  win.once('closed', () => {
+    if (currentWindow === win) {
+      currentWindow = null;
+    }
+  });
+
+  if (providerRegistered) return;
+  providerRegistered = true;
+
   const dataMutex = new Mutex();
   let songInfo: SongInfo | null = null;
 
@@ -195,7 +239,7 @@ const registerProvider = (win: BrowserWindow) => {
   ipcMain.on('peard:video-src-changed', async (_, data: GetPlayerResponse) => {
     const tempSongInfo = await dataMutex.runExclusive<SongInfo | null>(
       async () => {
-        songInfo = await handleData(data, win);
+        songInfo = await handleData(data, currentWindow);
         return songInfo;
       },
     );

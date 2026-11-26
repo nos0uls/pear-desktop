@@ -22,7 +22,16 @@ export const setPartial = (
   value: object,
   defaultValue?: object,
 ) => {
-  const newValue = deepmerge(defaultValue ?? {}, store.get(key) ?? {}, value);
+  const currentValue = store.get(key);
+  const newValue = deepmerge(
+    defaultValue ?? {},
+    typeof currentValue === 'object' &&
+      currentValue !== null &&
+      !Array.isArray(currentValue)
+      ? currentValue
+      : {},
+    value,
+  );
   store.set(key, newValue);
 };
 

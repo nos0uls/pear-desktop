@@ -8,13 +8,33 @@ import { store } from './store';
 import type { PluginConfig } from '@/types/plugins';
 
 export function getPlugins() {
-  return store.get('plugins') as Record<string, PluginConfig>;
+  const plugins = store.get('plugins') as Record<string, PluginConfig>;
+  return typeof plugins === 'object' &&
+    plugins !== null &&
+    !Array.isArray(plugins)
+    ? plugins
+    : {};
+}
+
+export function isEnabledSync(plugin: string) {
+  const stored = getPlugins()[plugin];
+  return typeof stored?.enabled === 'boolean' ? stored.enabled : undefined;
 }
 
 export async function isEnabled(plugin: string) {
+  // Fast path: enabled flag is already stored, no need to load all plugins
+  const enabled = isEnabledSync(plugin);
+  if (enabled !== undefined) {
+    return enabled;
+  }
+  const storedConfig = getPlugins()[plugin];
   const pluginConfig = deepmerge(
     (await allPlugins())[plugin]?.config ?? { enabled: false },
-    (store.get('plugins') as Record<string, PluginConfig>)[plugin] ?? {},
+    typeof storedConfig === 'object' &&
+      storedConfig !== null &&
+      !Array.isArray(storedConfig)
+      ? storedConfig
+      : {},
   );
   return pluginConfig !== undefined && pluginConfig.enabled;
 }
@@ -30,18 +50,21 @@ export function setOptions<T>(
   options: T,
   exclude: string[] = ['enabled'],
 ) {
-  const plugins = store.get('plugins') as Record<string, T>;
+  const plugins = getPlugins() as Record<string, T>;
   // HACK: This is a workaround for preventing changed options from being overwritten
+  // Copy first: deleting excluded keys must not mutate the caller's object
+  const opts: Partial<T> = { ...options };
   exclude.forEach((key) => {
-    if (Object.prototype.hasOwnProperty.call(options, key)) {
-      delete options[key as keyof T];
+    if (Object.prototype.hasOwnProperty.call(opts, key)) {
+      delete opts[key as keyof T];
     }
   });
+  const existing = plugins[plugin];
   store.set('plugins', {
     ...plugins,
     [plugin]: {
-      ...plugins[plugin],
-      ...options,
+      ...(typeof existing === 'object' && existing !== null ? existing : {}),
+      ...opts,
     },
   });
 }
@@ -58,7 +81,7 @@ export function setMenuOptions<T>(
 }
 
 export function getOptions<T>(plugin: string): T {
-  return (store.get('plugins') as Record<string, T>)[plugin];
+  return (getPlugins() as Record<string, T>)[plugin];
 }
 
 export function enable(plugin: string) {

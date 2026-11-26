@@ -48,7 +48,7 @@ export const injectCSSAsFile = async (
 };
 
 const setupCssInjection = (webContents: Electron.WebContents) => {
-  webContents.on('did-finish-load', () => {
+  const flush = () => {
     isLoaded = true;
 
     cssToInject.forEach(async (callback, css) => {
@@ -66,5 +66,14 @@ const setupCssInjection = (webContents: Electron.WebContents) => {
 
       callback?.(remove);
     });
-  });
+  };
+
+  // insertCSS doesn't survive navigation — re-inject on every load
+  webContents.on('did-finish-load', flush);
+
+  // Plugins may load after did-finish-load already fired (main plugins now
+  // initialize in parallel with the initial navigation) — flush immediately
+  if (!webContents.isLoadingMainFrame() && webContents.getURL()) {
+    flush();
+  }
 };

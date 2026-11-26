@@ -21,13 +21,14 @@ declare module '*.svg?raw' {
   export default html;
 }
 declare module '*.png' {
-  const element: HTMLImageElement;
+  // Vite serves assets as URL strings (see also `*?asset` in electron-vite)
+  const src: string;
 
-  export default element;
+  export default src;
 }
 declare module '*.jpg' {
-  const element: HTMLImageElement;
-  export default element;
+  const src: string;
+  export default src;
 }
 declare module '*.css' {
   const css: string;

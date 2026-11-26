@@ -43,14 +43,15 @@ export const forceLoadMenuPlugin = async (id: string, win: BrowserWindow) => {
     if (!plugin) return;
 
     const menu = plugin.menu?.(createContext(id, win));
-    if (menu) {
-      const result = await menu;
-      if (result.length > 0) {
-        menuTemplateMap[id] = result;
-      } else {
-        return;
-      }
-    } else return;
+    const result = menu ? await menu : undefined;
+    if (result && result.length > 0) {
+      menuTemplateMap[id] = result;
+    } else {
+      // Clear any stale entry — a plugin that now returns an empty menu
+      // must not keep rendering its previous items
+      delete menuTemplateMap[id];
+      return;
+    }
 
     console.log(
       LoggerPrefix,
@@ -69,8 +70,15 @@ export const forceLoadMenuPlugin = async (id: string, win: BrowserWindow) => {
 
 export const loadAllMenuPlugins = async (win: BrowserWindow) => {
   const pluginConfigs = config.plugins.getPlugins();
+  const plugins = await allPlugins();
 
-  for (const [pluginId, pluginDef] of Object.entries(await allPlugins())) {
+  for (const id of Object.keys(menuTemplateMap)) {
+    if (!plugins[id]) {
+      delete menuTemplateMap[id];
+    }
+  }
+
+  for (const [pluginId, pluginDef] of Object.entries(plugins)) {
     const config = deepmerge(
       pluginDef.config ?? { enabled: false },
       pluginConfigs[pluginId] ?? {},
@@ -78,6 +86,8 @@ export const loadAllMenuPlugins = async (win: BrowserWindow) => {
 
     if (config.enabled) {
       await forceLoadMenuPlugin(pluginId, win);
+    } else {
+      delete menuTemplateMap[pluginId];
     }
   }
 };

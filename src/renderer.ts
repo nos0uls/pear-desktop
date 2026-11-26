@@ -4,6 +4,7 @@ import 'mdui/mdui.css';
 import 'mdui';
 
 import { loadI18n, setLanguage, t as i18t } from '@/i18n';
+import { LoggerPrefix } from '@/utils';
 import {
   defaultTrustedTypePolicy,
   registerWindowDefaultTrustedTypePolicy,
@@ -40,6 +41,7 @@ async function listenForApiLoad() {
   if (!isApiLoaded) {
     api = document.querySelector('#movie_player');
     if (api) {
+      isApiLoaded = true;
       await onApiLoaded();
 
       return;
@@ -283,7 +285,13 @@ async function onApiLoaded() {
 
   window.ipcRenderer.on(
     'peard:search',
-    async (_, query: string, params?: string, continuation?: string) => {
+    async (
+      _,
+      requestId: string,
+      query: string,
+      params?: string,
+      continuation?: string,
+    ) => {
       const app = document.querySelector<MusicPlayerAppElement>('ytmusic-app');
       const searchBox =
         document.querySelector<SearchBoxElement>('ytmusic-search-box');
@@ -305,7 +313,7 @@ async function onApiLoaded() {
         suggestStats: searchBox.getSearchboxStats(),
       });
 
-      window.ipcRenderer.send('peard:search-results', result);
+      window.ipcRenderer.send('peard:search-results', requestId, result);
     },
   );
 
@@ -314,15 +322,17 @@ async function onApiLoaded() {
   const audioSource = audioContext.createMediaElementSource(video);
   audioSource.connect(audioContext.destination);
 
-  for (const [id, plugin] of Object.entries(getAllLoadedRendererPlugins())) {
-    if (typeof plugin.renderer !== 'function') {
-      await plugin.renderer?.onPlayerApiReady?.call(
-        plugin.renderer,
-        api!,
-        createContext(id),
-      );
-    }
-  }
+  await Promise.allSettled(
+    Object.entries(getAllLoadedRendererPlugins()).map(async ([id, plugin]) => {
+      if (typeof plugin.renderer !== 'function') {
+        await plugin.renderer?.onPlayerApiReady?.call(
+          plugin.renderer,
+          api!,
+          createContext(id),
+        );
+      }
+    }),
+  );
 
   if (firstDataLoaded) {
     document.dispatchEvent(
@@ -436,8 +446,9 @@ const definePearTransElements = () => {
 };
 
 const preload = async () => {
-  await loadI18n();
-  await setLanguage(window.mainConfig.get('options.language') ?? 'en');
+  const language = window.mainConfig.get('options.language') ?? 'en';
+  await loadI18n(language);
+  await setLanguage(language);
   window.i18n = {
     t: i18t.bind(i18next),
   };
@@ -525,7 +536,9 @@ const initObserver = async () => {
         api = playerApi;
         isApiLoaded = true;
 
-        onApiLoaded();
+        onApiLoaded().catch((err: unknown) => {
+          console.error(LoggerPrefix, err);
+        });
       }
     }
   });
@@ -536,4 +549,9 @@ const initObserver = async () => {
   });
 };
 
-initObserver().then(preload).then(main);
+initObserver()
+  .then(preload)
+  .then(main)
+  .catch((err: unknown) => {
+    console.error(LoggerPrefix, err);
+  });

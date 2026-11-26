@@ -16,6 +16,7 @@ import type { MenuTemplate } from './menu';
 
 // Prevent tray being garbage collected
 let tray: Electron.Tray | undefined;
+let traySongInfoRegistered = false;
 
 type TrayEvent = (
   event: Electron.KeyboardEvent,
@@ -42,8 +43,12 @@ export const setTrayOnDoubleClick = (fn: TrayEvent) => {
 };
 
 export const setUpTray = (app: Electron.App, win: Electron.BrowserWindow) => {
+  // Re-created per window — destroy the previous tray so it doesn't leak
+  // or keep controlling a destroyed window
+  tray?.destroy();
+  tray = undefined;
+
   if (!config.get('options.tray')) {
-    tray = undefined;
     return;
   }
 
@@ -78,6 +83,10 @@ export const setUpTray = (app: Electron.App, win: Electron.BrowserWindow) => {
   tray.setIgnoreDoubleClickEvents(true);
 
   tray.on('click', () => {
+    if (win.isDestroyed()) {
+      return;
+    }
+
     if (config.get('options.trayClickPlayPause')) {
       playPause();
     } else if (win.isVisible()) {
@@ -111,6 +120,10 @@ export const setUpTray = (app: Electron.App, win: Electron.BrowserWindow) => {
     {
       label: t('main.tray.show'),
       click() {
+        if (win.isDestroyed()) {
+          return;
+        }
+
         win.show();
         app.dock?.show();
       },
@@ -130,24 +143,28 @@ export const setUpTray = (app: Electron.App, win: Electron.BrowserWindow) => {
   const trayMenu = Menu.buildFromTemplate(template);
   tray.setContextMenu(trayMenu);
 
-  registerCallback((songInfo, event) => {
-    if (event === SongInfoEvent.TimeChanged) return;
+  // song-info callbacks accumulate — register only once across re-setups
+  if (!traySongInfoRegistered) {
+    traySongInfoRegistered = true;
+    registerCallback((songInfo, event) => {
+      if (event === SongInfoEvent.TimeChanged) return;
 
-    if (tray) {
-      if (typeof songInfo.isPaused === 'undefined') {
-        tray.setImage(defaultTrayIcon);
-        return;
+      if (tray) {
+        if (typeof songInfo.isPaused === 'undefined') {
+          tray.setImage(defaultTrayIcon);
+          return;
+        }
+
+        tray.setToolTip(
+          t('main.tray.tooltip.with-song-info', {
+            artist: songInfo.artist,
+            title: songInfo.title,
+            applicationName: APPLICATION_NAME,
+          }),
+        );
+
+        tray.setImage(songInfo.isPaused ? pausedTrayIcon : defaultTrayIcon);
       }
-
-      tray.setToolTip(
-        t('main.tray.tooltip.with-song-info', {
-          artist: songInfo.artist,
-          title: songInfo.title,
-          applicationName: APPLICATION_NAME,
-        }),
-      );
-
-      tray.setImage(songInfo.isPaused ? pausedTrayIcon : defaultTrayIcon);
-    }
-  });
+    });
+  }
 };

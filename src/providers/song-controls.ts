@@ -9,32 +9,69 @@ type ArgsType<T> = T | string[] | undefined;
 const parseNumberFromArgsType = (args: ArgsType<number>) => {
   if (typeof args === 'number') {
     return args;
-  } else if (Array.isArray(args)) {
-    return Number(args[0]);
-  } else {
+  }
+
+  // Protocol commands arrive as bare strings (see protocol-handler.ts)
+  const raw = Array.isArray(args) ? args[0] : args;
+  if (typeof raw !== 'string' || raw === '') {
     return null;
   }
+
+  const parsed = Number(raw);
+  return Number.isNaN(parsed) ? null : parsed;
 };
 
 const parseBooleanFromArgsType = (args: ArgsType<boolean>) => {
   if (typeof args === 'boolean') {
     return args;
-  } else if (Array.isArray(args)) {
-    return args[0] === 'true';
-  } else {
+  }
+
+  // Protocol commands arrive as bare strings (see protocol-handler.ts)
+  const raw = Array.isArray(args) ? args[0] : args;
+  if (typeof raw !== 'string') {
     return null;
   }
+
+  return raw === 'true';
 };
 
 const parseStringFromArgsType = (args: ArgsType<string>) => {
   if (typeof args === 'string') {
     return args;
   } else if (Array.isArray(args)) {
-    return args[0];
+    return args[0] ?? null;
   } else {
     return null;
   }
 };
+
+// 'peard:search' requests carry a request id that the renderer echoes back
+// on 'peard:search-results', so concurrent searches each resolve with their
+// own response instead of racing over the shared channel. The map is
+// module-level because every getSongControls() consumer shares the same
+// 'peard:search-results' channel
+const pendingSearches = new Map<
+  string,
+  {
+    resolve: (result: unknown) => void;
+    reject: (error: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }
+>();
+let searchRequestCounter = 0;
+
+ipcMain.on(
+  'peard:search-results',
+  (_: unknown, requestId: string, result: unknown) => {
+    const pending = pendingSearches.get(requestId);
+    // Unknown or already-expired request ids are ignored
+    if (!pending) return;
+
+    pendingSearches.delete(requestId);
+    clearTimeout(pending.timer);
+    pending.resolve(result);
+  },
+);
 
 export const getSongControls = (win: BrowserWindow) => {
   return {
@@ -49,7 +86,7 @@ export const getSongControls = (win: BrowserWindow) => {
     seekTo: (seconds: ArgsType<number>) => {
       const secondsNumber = parseNumberFromArgsType(seconds);
       if (secondsNumber !== null) {
-        win.webContents.send('peard:seek-to', seconds);
+        win.webContents.send('peard:seek-to', secondsNumber);
       }
     },
     goBack: (seconds: ArgsType<number>) => {
@@ -61,7 +98,7 @@ export const getSongControls = (win: BrowserWindow) => {
     goForward: (seconds: ArgsType<number>) => {
       const secondsNumber = parseNumberFromArgsType(seconds);
       if (secondsNumber !== null) {
-        win.webContents.send('peard:seek-by', seconds);
+        win.webContents.send('peard:seek-by', secondsNumber);
       }
     },
     requestShuffleInformation: () => {
@@ -71,14 +108,14 @@ export const getSongControls = (win: BrowserWindow) => {
     switchRepeat: (n: ArgsType<number> = 1) => {
       const repeat = parseNumberFromArgsType(n);
       if (repeat !== null) {
-        win.webContents.send('peard:switch-repeat', n);
+        win.webContents.send('peard:switch-repeat', repeat);
       }
     },
     // General
     setVolume: (volume: ArgsType<number>) => {
       const volumeNumber = parseNumberFromArgsType(volume);
       if (volumeNumber !== null) {
-        win.webContents.send('peard:update-volume', volume);
+        win.webContents.send('peard:update-volume', volumeNumber);
       }
     },
     setFullscreen: (isFullscreen: ArgsType<boolean>) => {
@@ -107,7 +144,7 @@ export const getSongControls = (win: BrowserWindow) => {
     // Queue
     addSongToQueue: (videoId: string, queueInsertPosition: string) => {
       const videoIdValue = parseStringFromArgsType(videoId);
-      if (videoIdValue === null) return;
+      if (!videoIdValue) return;
 
       win.webContents.send(
         'peard:add-to-queue',
@@ -139,12 +176,28 @@ export const getSongControls = (win: BrowserWindow) => {
     },
     clearQueue: () => win.webContents.send('peard:clear-queue'),
 
-    search: (query: string, params?: string, continuation?: string) =>
-      new Promise((resolve) => {
-        ipcMain.once('peard:search-results', (_, result) => {
-          resolve(result as string);
-        });
-        win.webContents.send('peard:search', query, params, continuation);
-      }),
+    search: (query: string, params?: string, continuation?: string) => {
+      return new Promise((resolve, reject) => {
+        if (win.isDestroyed()) {
+          resolve(null);
+          return;
+        }
+
+        const requestId = `${++searchRequestCounter}-${Date.now()}`;
+        const timer = setTimeout(() => {
+          // Drop the pending entry so a late response is ignored
+          pendingSearches.delete(requestId);
+          reject(new Error('peard:search timed out'));
+        }, 30_000);
+        pendingSearches.set(requestId, { resolve, reject, timer });
+        win.webContents.send(
+          'peard:search',
+          requestId,
+          query,
+          params,
+          continuation,
+        );
+      });
+    },
   };
 };

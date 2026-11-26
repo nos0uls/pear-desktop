@@ -1,4 +1,7 @@
-const domParser = new DOMParser();
+// Lazy: this module is reachable from the main process through the
+// utils/renderer barrel (plugin index files are imported by allPlugins),
+// where DOMParser does not exist
+let domParser: DOMParser | undefined;
 
 /**
  * Creates a DOM element from an HTML string
@@ -6,6 +9,7 @@ const domParser = new DOMParser();
  * @returns The DOM element
  */
 export const ElementFromHtml = (html: string): HTMLElement => {
+  domParser ??= new DOMParser();
   return (domParser.parseFromString(html, 'text/html') as HTMLDocument).body
     .firstElementChild as HTMLElement;
 };

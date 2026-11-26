@@ -3,6 +3,7 @@ import { LikeType, type GetState } from '@/types/datahost-get-state';
 import { singleton } from './decorators';
 
 import type { SongInfo } from './song-info';
+import type { GetPlayerResponse } from '@/types/get-player-response';
 import type { MusicPlayer } from '@/types/music-player';
 import type {
   AlbumDetails,
@@ -35,12 +36,20 @@ export const setupSeekedListener = singleton(() => {
 });
 
 export const setupTimeChangedListener = singleton(() => {
+  let lastSentSecond = -1;
   const progressObserver = new MutationObserver((mutations) => {
     for (const mutation of mutations) {
       const target = mutation.target as Node & { value: string };
       const numberValue = Number(target.value);
-      window.ipcRenderer.send('peard:time-changed', numberValue);
       songInfo.elapsedSeconds = numberValue;
+
+      // Send IPC only when the whole second changes — the progress bar
+      // mutates several times per second
+      const wholeSecond = Math.floor(numberValue);
+      if (wholeSecond !== lastSentSecond) {
+        lastSentSecond = wholeSecond;
+        window.ipcRenderer.send('peard:time-changed', numberValue);
+      }
     }
   });
   const progressBar = document.querySelector('#progress-bar');
@@ -115,11 +124,16 @@ export const setupLikeChangedListener = singleton(() => {
 });
 
 export const setupVolumeChangedListener = singleton((api: MusicPlayer) => {
+  // Debounce slider drags — volumechange fires tens of times per second
+  let volumeTimeout: ReturnType<typeof setTimeout> | undefined;
   document.querySelector('video')?.addEventListener('volumechange', () => {
-    window.ipcRenderer.send('peard:volume-changed', {
-      state: api.getVolume(),
-      isMuted: api.isMuted(),
-    });
+    clearTimeout(volumeTimeout);
+    volumeTimeout = setTimeout(() => {
+      window.ipcRenderer.send('peard:volume-changed', {
+        state: api.getVolume(),
+        isMuted: api.isMuted(),
+      });
+    }, 150);
   });
 
   // Emit the initial value as well; as it's persistent between launches.
@@ -181,18 +195,26 @@ export const setupAutoPlayChangedListener = singleton(() => {
     '.autoplay > tp-yt-paper-toggle-button',
   );
 
+  // Throttle: the toggle mutates several attributes (class/style/aria) per
+  // switch — each used to trigger a full queue dump over IPC
+  let lastSent = 0;
   const observer = new MutationObserver(() => {
+    const now = Date.now();
+    if (now - lastSent < 500) return;
+    lastSent = now;
     window.ipcRenderer.send('peard:autoplay-changed');
   });
 
-  observer.observe(autoplaySlider!, {
-    attributes: true,
-    childList: false,
-    subtree: false,
-  });
+  if (autoplaySlider) {
+    observer.observe(autoplaySlider, {
+      attributes: true,
+      childList: false,
+      subtree: false,
+    });
+  }
 });
 
-export const setupSongInfo = (api: MusicPlayer) => {
+export const setupSongInfo = singleton((api: MusicPlayer) => {
   window.ipcRenderer.on('peard:setup-time-changed-listener', () => {
     setupTimeChangedListener();
   });
@@ -352,6 +374,14 @@ export const setupSongInfo = (api: MusicPlayer) => {
     data.videoDetails.elapsedSeconds = 0;
     data.videoDetails.isPaused = false;
 
-    window.ipcRenderer.send('peard:video-src-changed', data);
+    // Send only what consumers use — the full response is hundreds of KB
+    // (streamingData, playbackTracking, captions, storyboards, ...)
+    window.ipcRenderer.send('peard:video-src-changed', {
+      videoDetails: data.videoDetails,
+      microformat: data.microformat,
+      responseContext: {
+        serviceTrackingParams: data.responseContext?.serviceTrackingParams,
+      },
+    } as GetPlayerResponse);
   }
-};
+});
