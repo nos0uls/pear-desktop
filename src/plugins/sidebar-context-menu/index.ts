@@ -83,11 +83,7 @@ const headerButtonItems = (header: Record<string, unknown>): unknown[] => {
       // Labels look like "Плейлист – воспроизвести" — keep just the action.
       // The separator is locale-dependent (en dash, em dash or hyphen), so
       // split on all of them; with none, pop() just yields the whole label
-      const text =
-        raw
-          .split(/[–—-]/)
-          .pop()!
-          .trim() || raw;
+      const text = raw.split(/[–—-]/).pop()!.trim() || raw;
       items.push({
         menuNavigationItemRenderer: {
           text: {

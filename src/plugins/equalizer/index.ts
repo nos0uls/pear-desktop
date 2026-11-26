@@ -115,9 +115,10 @@ export default createPlugin({
     onPlayerApiReady(playerApi: MusicPlayer) {
       // Enabled mid-track: no can-play event until the next track —
       // reload the current one so the chain picks it up immediately
-      if (playerApi.getPlayerState() === 1 && !chainContext) {
+      const videoDetails = playerApi.getPlayerResponse()?.videoDetails;
+      if (videoDetails && playerApi.getPlayerState() === 1 && !chainContext) {
         playerApi.loadVideoById(
-          playerApi.getPlayerResponse().videoDetails.videoId,
+          videoDetails.videoId,
           playerApi.getCurrentTime(),
           playerApi.getUserPlaybackQualityPreference(),
         );

@@ -11,7 +11,7 @@ interface LRCLine {
   words: { timeInMs: number; word: string }[];
 }
 
-interface LRC {
+interface LRCParserResult {
   tags: LRCTag[];
   lines: LRCLine[];
 }
@@ -26,8 +26,8 @@ const timestampRegex = /^\[(?<minutes>\d+):(?<seconds>\d+)(?:\.(?<centiseconds>\
 const wordRegex = /<(?<minutes>\d+):(?<seconds>\d+)(?:\.(?<centiseconds>\d+))?>\s*(?<word>[^<]*)/g;
 
 export const LRC = {
-  parse: (text: string): LRC => {
-    const lrc: LRC = {
+  parse: (text: string): LRCParserResult => {
+    const lrc: LRCParserResult = {
       tags: [],
       lines: [],
     };
