@@ -193,7 +193,10 @@ export const TitleBar = (props: TitleBarProps) => {
   const [ignoreTransition, setIgnoreTransition] = createSignal(false);
   const [openTarget, setOpenTarget] = createSignal<HTMLElement | null>(null);
   const [menu, setMenu] = createSignal<Menu | null>(null);
-  const [mouseY, setMouseY] = createSignal(0);
+  // Boolean instead of raw clientY: a mousemove fires per pixel moved, and
+  // only crossing the 32px threshold can change the panel visibility —
+  // updating a signal with every pixel would re-render constantly
+  const [mouseNearTop, setMouseNearTop] = createSignal(false);
 
   const [data, { refetch }] = createResource(
     async () => (await props.ipc.invoke('get-menu')) as Promise<Menu | null>,
@@ -270,8 +273,15 @@ export const TitleBar = (props: TitleBarProps) => {
   };
 
   const listener = (e: MouseEvent) => {
-    setMouseY(e.clientY);
+    const nearTop = e.clientY < 32;
+    if (nearTop !== mouseNearTop()) setMouseNearTop(nearTop);
   };
+
+  // Named references so onCleanup can detach everything onMount attached —
+  // anonymous listeners would leak if the title bar ever remounts
+  let bodyClickListener: ((e: MouseEvent) => void) | undefined;
+  let layoutScrollListener: (() => void) | undefined;
+  let layoutElement: HTMLElement | null = null;
 
   const isEditableEvent = (e: KeyboardEvent) => {
     const target = e.composedPath()[0] ?? e.target;
@@ -318,7 +328,7 @@ export const TitleBar = (props: TitleBarProps) => {
     props.ipc.on('window-unmaximize', refetchMaximize);
 
     // close menu when the outside of the panel or sub-panel is clicked
-    document.body.addEventListener('click', (e) => {
+    bodyClickListener = (e) => {
       if (
         e.target instanceof HTMLElement &&
         !(
@@ -328,20 +338,24 @@ export const TitleBar = (props: TitleBarProps) => {
       ) {
         setOpenTarget(null);
       }
-    });
+    };
+    document.body.addEventListener('click', bodyClickListener);
 
     // tracking mouse position
     window.addEventListener('mousemove', listener);
     window.addEventListener('keydown', hotkeyListener);
     const ytmusicAppLayout = document.querySelector<HTMLElement>('#layout');
-    ytmusicAppLayout?.addEventListener('scroll', () => {
+    layoutScrollListener = () => {
+      if (!ytmusicAppLayout) return;
       const scrollValue = ytmusicAppLayout.scrollTop;
       if (scrollValue > 20) {
         ytmusicAppLayout.classList.add('content-scrolled');
       } else {
         ytmusicAppLayout.classList.remove('content-scrolled');
       }
-    });
+    };
+    ytmusicAppLayout?.addEventListener('scroll', layoutScrollListener);
+    layoutElement = ytmusicAppLayout;
   });
 
   createEffect(() => {
@@ -353,13 +367,22 @@ export const TitleBar = (props: TitleBarProps) => {
   onCleanup(() => {
     window.removeEventListener('mousemove', listener);
     window.removeEventListener('keydown', hotkeyListener);
+    if (bodyClickListener) {
+      document.body.removeEventListener('click', bodyClickListener);
+      bodyClickListener = undefined;
+    }
+    if (layoutScrollListener) {
+      layoutElement?.removeEventListener('scroll', layoutScrollListener);
+      layoutScrollListener = undefined;
+    }
+    layoutElement = null;
   });
 
   return (
     <nav
       class={titleStyle()}
       data-macos={props.isMacOS}
-      data-show={mouseY() < 32}
+      data-show={mouseNearTop()}
       data-ytmd-main-panel={true}
       id={'ytmd-title-bar-main-panel'}
     >

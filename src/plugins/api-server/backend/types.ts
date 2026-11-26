@@ -18,6 +18,7 @@ export type BackendType = {
   volumeState?: VolumeState;
   unregisterSongInfo?: () => void;
   cleanupWebsocket?: () => void;
+  cachedConfig?: APIServerConfig;
 
   init: (ctx: BackendContext<APIServerConfig>) => void;
   run: (config: APIServerConfig) => void;

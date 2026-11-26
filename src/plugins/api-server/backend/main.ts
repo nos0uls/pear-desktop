@@ -37,6 +37,7 @@ const LOOPBACK_ORIGIN =
 export const backend = createBackend<BackendType, APIServerConfig>({
   async start(ctx) {
     const config = await ctx.getConfig();
+    this.cachedConfig = config;
 
     this.init(ctx);
     this.unregisterSongInfo = registerCallback((songInfo) => {
@@ -73,6 +74,7 @@ export const backend = createBackend<BackendType, APIServerConfig>({
     this.end();
   },
   onConfigChange(config) {
+    this.cachedConfig = config;
     const old = this.oldConfig;
     if (
       old?.hostname === config.hostname &&
@@ -95,12 +97,18 @@ export const backend = createBackend<BackendType, APIServerConfig>({
   init(backendCtx) {
     this.app = new Hono();
 
+    // Config is cached on the backend object and refreshed in
+    // onConfigChange — awaiting getConfig() per request would re-merge
+    // plugin defaults with the store on every API call
+    const getCachedConfig = async () =>
+      this.cachedConfig ?? (await backendCtx.getConfig());
+
     // Permissive CORS and Private Network Access are only needed by
     // companion apps when the server is explicitly bound to a non-loopback
     // address. On a loopback bind, requests carrying a foreign Origin are
     // rejected so arbitrary websites cannot drive the player.
     this.app.use('*', async (ctx, next) => {
-      const config = await backendCtx.getConfig();
+      const config = await getCachedConfig();
       if (!LOOPBACK_HOSTS.has(config.hostname)) {
         // for web remote control
         ctx.header('Access-Control-Allow-Private-Network', 'true');
@@ -120,7 +128,7 @@ export const backend = createBackend<BackendType, APIServerConfig>({
       '*',
       cors({
         origin: async (requestOrigin) => {
-          const config = await backendCtx.getConfig();
+          const config = await getCachedConfig();
           if (!LOOPBACK_HOSTS.has(config.hostname)) return '*';
           return LOOPBACK_ORIGIN.test(requestOrigin) ? requestOrigin : null;
         },
@@ -133,7 +141,7 @@ export const backend = createBackend<BackendType, APIServerConfig>({
         return await next();
       }
 
-      const config = await backendCtx.getConfig();
+      const config = await getCachedConfig();
 
       if (config.authStrategy !== AuthStrategy.NONE) {
         return await jwt({
@@ -150,7 +158,7 @@ export const backend = createBackend<BackendType, APIServerConfig>({
       }
 
       const result = await JWTPayloadSchema.spa(await ctx.get('jwtPayload'));
-      const config = await backendCtx.getConfig();
+      const config = await getCachedConfig();
 
       const isAuthorized =
         config.authStrategy === AuthStrategy.NONE ||
