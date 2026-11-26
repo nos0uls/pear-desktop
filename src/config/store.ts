@@ -290,13 +290,22 @@ const migrations = {
   },
 };
 
+// The same module is bundled into both main and preload. Migrations rewrite
+// the config file, so only the main process may run them — preload starting
+// concurrently would race the same migration writes. Reads in preload are
+// tolerant of an unmigrated snapshot (defaults are merged), and `watch`
+// resyncs it once main finishes migrating.
+const isPreloadProcess =
+  typeof process !== 'undefined' &&
+  (process as NodeJS.Process & { type?: string }).type === 'renderer';
+
 const innerStore = new Store({
   defaults: {
     ...defaults,
     // README: 'plugin' uses deepmerge to populate the default values, so it is not necessary to include it here
   },
   clearInvalidConfig: false,
-  migrations,
+  migrations: isPreloadProcess ? {} : migrations,
   // Watch the file so external writes (e.g. the other bundled store copy in
   // preload/main) propagate here through the onDidAnyChange resnapshot below
   watch: true,
