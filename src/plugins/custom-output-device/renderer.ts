@@ -17,6 +17,13 @@ const updateDeviceList = async (
     newDevices[device.deviceId] = device.label;
   }
   const options = await context.getConfig();
+  const prevDevices = options.devices ?? {};
+  const newKeys = Object.keys(newDevices);
+  const sameDevices =
+    newKeys.length === Object.keys(prevDevices).length &&
+    newKeys.every((key) => prevDevices[key] === newDevices[key]);
+  if (sameDevices) return;
+
   options.devices = newDevices;
   context.setConfig(options);
 };
@@ -39,6 +46,7 @@ export const renderer = createRenderer<
   {
     options?: CustomOutputPluginConfig;
     audioContext?: AudioContext;
+    permissionProbe?: MediaStream;
     audioCanPlayHandler: (event: CustomEvent<Compressor>) => Promise<void>;
   },
   CustomOutputPluginConfig
@@ -50,7 +58,19 @@ export const renderer = createRenderer<
 
   async onPlayerApiReady(_: MusicPlayer, context) {
     this.options = await context.getConfig();
-    await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    // getUserMedia is only a permission probe so that enumerateDevices()
+    // returns device labels — release the mic immediately instead of
+    // keeping it captured for the whole session. Without mic access the
+    // plugin still works, just with empty device labels
+    try {
+      this.permissionProbe = await navigator.mediaDevices.getUserMedia({
+        audio: true,
+        video: false,
+      });
+      this.permissionProbe.getTracks().forEach((track) => track.stop());
+    } catch {
+      // NotAllowedError / NotFoundError — continue initialization
+    }
     navigator.mediaDevices.ondevicechange = async () =>
       await updateDeviceList(context);
 
@@ -71,6 +91,8 @@ export const renderer = createRenderer<
       this.audioCanPlayHandler,
     );
     navigator.mediaDevices.ondevicechange = null;
+    this.permissionProbe?.getTracks().forEach((track) => track.stop());
+    this.permissionProbe = undefined;
   },
 
   async onConfigChange(config) {

@@ -17,6 +17,7 @@ export default createPlugin<
     api: MusicPlayer | null;
     eventListener: (event: CustomEvent<VideoDataChanged>) => void;
     timeUpdateListener: (e: Event) => void;
+    unmuteAfterPause: (video: HTMLVideoElement | null) => void;
   },
   DisableAutoPlayPluginConfig
 >({
@@ -54,12 +55,24 @@ export default createPlugin<
 
       if (event.detail.name === 'dataloaded') {
         this.api?.pauseVideo();
-        document
-          .querySelector<HTMLVideoElement>('video')
-          ?.addEventListener('timeupdate', this.timeUpdateListener, {
-            once: true,
-          });
+        const video = document.querySelector<HTMLVideoElement>('video');
+        video?.addEventListener('timeupdate', this.timeUpdateListener, {
+          once: true,
+        });
+        this.unmuteAfterPause(video);
       }
+    },
+    unmuteAfterPause(video: HTMLVideoElement | null) {
+      // The window was muted at startup to hide the autoplay blip — unmute
+      // once the pause actually lands
+      const unmute = () => window.ipcRenderer.send('peard:unmute-audio');
+      if (!video || video.paused) {
+        unmute();
+        return;
+      }
+      video.addEventListener('pause', unmute, { once: true });
+      // Never stay muted if the pause event never arrives
+      setTimeout(unmute, 2000);
     },
     timeUpdateListener(e: Event) {
       if (e.target instanceof HTMLVideoElement) {
@@ -76,6 +89,7 @@ export default createPlugin<
     },
     stop() {
       document.removeEventListener('videodatachange', this.eventListener);
+      window.ipcRenderer.send('peard:unmute-audio');
     },
     onConfigChange(newConfig) {
       this.config = newConfig;

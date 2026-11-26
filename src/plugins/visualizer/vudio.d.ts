@@ -29,6 +29,9 @@ declare module 'vudio/umd/vudio' {
       options: VudioOptions = {},
     );
 
+    /* created internally in __init from its own AudioContext */
+    analyser: AnalyserNode;
+
     dance(): void;
     pause(): void;
     setOption(options: VudioOptions): void;

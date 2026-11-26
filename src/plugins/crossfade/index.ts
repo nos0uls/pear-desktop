@@ -10,6 +10,7 @@ import { createPlugin } from '@/utils';
 import { VolumeFader } from './fader';
 
 import type { RendererContext } from '@/types/contexts';
+import type { MusicPlayer } from '@/types/music-player';
 import type { BrowserWindow } from 'electron';
 
 export type CrossfadePluginConfig = {
@@ -26,6 +27,7 @@ export default createPlugin<
   {
     config?: CrossfadePluginConfig;
     ipc?: RendererContext<CrossfadePluginConfig>['ipc'];
+    playerCleanup?: () => void;
   },
   CrossfadePluginConfig
 >({
@@ -180,13 +182,25 @@ export default createPlugin<
       this.config = await getConfig();
       this.ipc = ipc;
     },
+    stop() {
+      this.playerCleanup?.();
+    },
     onConfigChange(newConfig) {
       this.config = newConfig;
     },
-    onPlayerApiReady() {
-      let transitionAudio: Howl; // Howler audio used to fade out the current music
+    onPlayerApiReady(playerApi: MusicPlayer) {
+      // Can run again on hot re-enable — undo the previous run first
+      this.playerCleanup?.();
+
+      let transitionAudio: Howl | undefined; // Howler audio used to fade out the current music
       let firstVideo = true;
-      let waitForTransition: Promise<unknown>;
+      let waitForTransition: Promise<unknown> | undefined;
+      let resolveTransition: (() => void) | undefined;
+      let videoSyncCleanup: (() => void) | null = null;
+      // Volume the main <video> had before a fade muted it — restored on the
+      // next play so the player is never stuck at volume 0
+      let mutedVideoVolume: number | null = null;
+      let stopped = false;
 
       const getStreamURL = async (videoID: string): Promise<string> =>
         this.ipc?.invoke('audio-url', videoID) as Promise<string>;
@@ -198,7 +212,7 @@ export default createPlugin<
         transitionAudio && transitionAudio.state() === 'loaded';
 
       const watchVideoIDChanges = (cb: (id: string) => void) => {
-        window.navigation.addEventListener('navigate', (event) => {
+        const onNavigate = (event: NavigateEvent) => {
           const currentVideoID = getVideoIDFromURL(
             (event.currentTarget as Navigation).currentEntry?.url ?? '',
           );
@@ -218,13 +232,17 @@ export default createPlugin<
               firstVideo = false;
             }
           }
-        });
+        };
+
+        window.navigation.addEventListener('navigate', onNavigate);
+        return () =>
+          window.navigation.removeEventListener('navigate', onNavigate);
       };
 
       const createAudioForCrossfade = (url: string) => {
-        if (transitionAudio) {
-          transitionAudio.unload();
-        }
+        // Release the previous muted decoder element before creating a new
+        // one, otherwise HTMLAudioElements (and their decoders) pile up
+        transitionAudio?.unload();
 
         transitionAudio = new Howl({
           src: url,
@@ -235,6 +253,10 @@ export default createPlugin<
       };
 
       const syncVideoWithTransitionAudio = () => {
+        // The <video> element is reused across tracks — drop the previous
+        // track's listeners before registering new ones
+        videoSyncCleanup?.();
+
         const video = document.querySelector('video')!;
 
         const videoFader = new VolumeFader(video, {
@@ -242,32 +264,39 @@ export default createPlugin<
           fadeDuration: this.config?.fadeInDuration,
         });
 
-        transitionAudio.play();
-        transitionAudio.seek(video.currentTime);
+        transitionAudio?.play();
+        transitionAudio?.seek(video.currentTime);
 
-        video.addEventListener('seeking', () => {
-          transitionAudio.seek(video.currentTime);
-        });
+        const onSeeking = () => {
+          transitionAudio?.seek(video.currentTime);
+        };
+        const onPause = () => {
+          transitionAudio?.pause();
+        };
+        const onPlay = () => {
+          transitionAudio?.play();
+          transitionAudio?.seek(video.currentTime);
 
-        video.addEventListener('pause', () => {
-          transitionAudio.pause();
-        });
-
-        video.addEventListener('play', () => {
-          transitionAudio.play();
-          transitionAudio.seek(video.currentTime);
-
-          // Fade in
-          const videoVolume = video.volume;
+          // Fade in — a finished/interrupted fade leaves the video muted,
+          // so restore the volume saved before the fade instead of
+          // "restoring" 0 and silencing the player forever
+          const videoVolume = mutedVideoVolume ?? video.volume;
+          mutedVideoVolume = null;
           video.volume = 0;
           videoFader.fadeTo(videoVolume);
-        });
+        };
 
         // Exit just before the end for the transition
         const transitionBeforeEnd = () => {
+          // Clamp the fade window to half the track — otherwise tracks
+          // shorter than secondsBeforeEnd get skipped instantly
+          const secondsBeforeEnd = Math.min(
+            this.config?.secondsBeforeEnd ?? 0,
+            video.duration / 2,
+          );
+
           if (
-            video.currentTime >=
-              video.duration - (this.config?.secondsBeforeEnd ?? 0) &&
+            video.currentTime >= video.duration - secondsBeforeEnd &&
             isReadyToCrossfade()
           ) {
             video.removeEventListener('timeupdate', transitionBeforeEnd);
@@ -277,7 +306,17 @@ export default createPlugin<
           }
         };
 
+        video.addEventListener('seeking', onSeeking);
+        video.addEventListener('pause', onPause);
+        video.addEventListener('play', onPlay);
         video.addEventListener('timeupdate', transitionBeforeEnd);
+
+        videoSyncCleanup = () => {
+          video.removeEventListener('seeking', onSeeking);
+          video.removeEventListener('pause', onPause);
+          video.removeEventListener('play', onPlay);
+          video.removeEventListener('timeupdate', transitionBeforeEnd);
+        };
       };
 
       const crossfade = (cb: () => void) => {
@@ -286,29 +325,43 @@ export default createPlugin<
           return;
         }
 
-        let resolveTransition: () => void;
+        // A previous fade may still be pending (interrupted navigation,
+        // throttled rAF) — release its waiter so it can't hang forever
+        resolveTransition?.();
         waitForTransition = new Promise<void>((resolve) => {
           resolveTransition = resolve;
         });
 
         const video = document.querySelector('video')!;
 
-        const fader = new VolumeFader(transitionAudio._sounds[0]._node, {
-          initialVolume: video.volume,
+        // The video may still be muted by an interrupted previous fade —
+        // fall back to the volume stored then (or the player's own setting)
+        const previousVolume =
+          video.volume > 0
+            ? video.volume
+            : (mutedVideoVolume ?? playerApi.getVolume() / 100);
+
+        const fader = new VolumeFader(transitionAudio!._sounds[0]._node, {
+          initialVolume: previousVolume,
           fadeScaling: this.config?.fadeScaling,
           fadeDuration: this.config?.fadeOutDuration,
         });
 
         // Fade out the music
+        mutedVideoVolume = previousVolume;
         video.volume = 0;
         fader.fadeOut(() => {
-          resolveTransition();
+          firstVideo = false;
+          resolveTransition?.();
+          resolveTransition = undefined;
           cb();
         });
       };
 
-      watchVideoIDChanges(async (videoID) => {
+      const unwatchVideoIDChanges = watchVideoIDChanges(async (videoID) => {
         await waitForTransition;
+        if (stopped) return;
+
         const url = await getStreamURL(videoID);
         if (!url) {
           return;
@@ -316,6 +369,31 @@ export default createPlugin<
 
         createAudioForCrossfade(url);
       });
+
+      this.playerCleanup = () => {
+        stopped = true;
+        firstVideo = true;
+        unwatchVideoIDChanges();
+        videoSyncCleanup?.();
+        videoSyncCleanup = null;
+
+        // A fade in progress leaves the main <video> muted — restore it
+        const video = document.querySelector('video');
+        if (video && mutedVideoVolume !== null) {
+          video.volume = mutedVideoVolume;
+          mutedVideoVolume = null;
+        } else if (video && video.volume === 0) {
+          video.volume = playerApi.getVolume() / 100;
+        }
+
+        // Free the muted parallel decoder element
+        transitionAudio?.unload();
+        transitionAudio = undefined;
+
+        // Release anything still awaiting the fade
+        resolveTransition?.();
+        resolveTransition = undefined;
+      };
     },
   },
 });

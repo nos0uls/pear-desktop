@@ -309,8 +309,9 @@ export class VolumeFader {
           (this.fade.time.end - this.fade.time.start);
 
         // Compute current level on internal scale
-        const level =
-          (progress * (this.fade.volume.end - this.fade.volume.start)) + this.fade.volume.start;
+        const scaledProgress =
+          progress * (this.fade.volume.end - this.fade.volume.start);
+        const level = scaledProgress + this.fade.volume.start;
 
         // Map fade level to volume level and apply it to media element
         this.media.volume = this.scale.internalToVolume(level);
@@ -377,7 +378,8 @@ export class VolumeFader {
     input = Math.log10(input);
 
     // Scale minus something × 10 dB to 0…1 (clipping at 0)
-    return Math.max(1 + (input / dynamicRange), 0);
+    const scaledInput = input / dynamicRange;
+    return Math.max(1 + scaledInput, 0);
   }
 }
 

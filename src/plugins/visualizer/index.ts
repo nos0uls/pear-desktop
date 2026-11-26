@@ -61,7 +61,9 @@ type RenderProps = {
   visualizerInstance: Visualizer | null;
   audioContext: AudioContext | null;
   audioSource: MediaElementAudioSourceNode | null;
+  gainNode: GainNode | null;
   observer: ResizeObserver | null;
+  audioCanPlayListener: ((e: CustomEvent<Compressor>) => void) | null;
 };
 
 export default createPlugin({
@@ -158,7 +160,9 @@ export default createPlugin({
       visualizerInstance: null,
       audioContext: null,
       audioSource: null,
+      gainNode: null,
       observer: null,
+      audioCanPlayListener: null,
     } as RenderProps,
 
     createVisualizer(
@@ -167,6 +171,10 @@ export default createPlugin({
     ) {
       this.props.visualizerInstance?.destroy();
       this.props.visualizerInstance = null;
+      this.props.gainNode?.disconnect();
+      this.props.gainNode = null;
+      this.props.observer?.disconnect();
+      this.props.observer = null;
 
       if (!this.props.audioContext || !this.props.audioSource) return;
       if (!config.enabled) return;
@@ -194,6 +202,7 @@ export default createPlugin({
       const gainNode = this.props.audioContext.createGain();
       gainNode.gain.value = 1.25;
       this.props.audioSource.connect(gainNode);
+      this.props.gainNode = gainNode;
 
       let visualizerType: {
         new (...args: ConstructorParameters<typeof vudio>): Visualizer;
@@ -223,7 +232,6 @@ export default createPlugin({
       };
       resizeVisualizer();
 
-      this.props.observer?.disconnect();
       this.props.observer = new ResizeObserver(resizeVisualizer);
       this.props.observer.observe(visualizerContainer);
     },
@@ -233,15 +241,35 @@ export default createPlugin({
     },
 
     onPlayerApiReady(_, { getConfig }) {
+      this.props.audioCanPlayListener = async (e: CustomEvent<Compressor>) => {
+        this.props.audioContext = e.detail.audioContext;
+        this.props.audioSource = e.detail.audioSource;
+        this.createVisualizer(await getConfig());
+      };
       document.addEventListener(
         'peard:audio-can-play',
-        async (e) => {
-          this.props.audioContext = e.detail.audioContext;
-          this.props.audioSource = e.detail.audioSource;
-          this.createVisualizer(await getConfig());
-        },
+        this.props.audioCanPlayListener,
         { passive: true },
       );
+    },
+
+    stop() {
+      this.props.visualizerInstance?.destroy();
+      this.props.visualizerInstance = null;
+      this.props.observer?.disconnect();
+      this.props.observer = null;
+      this.props.gainNode?.disconnect();
+      this.props.gainNode = null;
+      this.props.audioContext = null;
+      this.props.audioSource = null;
+      if (this.props.audioCanPlayListener) {
+        document.removeEventListener(
+          'peard:audio-can-play',
+          this.props.audioCanPlayListener,
+        );
+        this.props.audioCanPlayListener = null;
+      }
+      document.querySelector<HTMLCanvasElement>('#visualizer')?.remove();
     },
   },
 });

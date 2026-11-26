@@ -1,65 +1,177 @@
 import { t } from '@/i18n';
+import { setAudioChainSegment } from '@/plugins/utils/renderer';
 import { createPlugin } from '@/utils';
 
 import type { MusicPlayer } from '@/types/music-player';
 
+// Perceptual logarithmic scale: slider 0..1 maps linearly in dB over
+// [-DYNAMIC_RANGE_DB, 0] dB, with 0 mapped to exact silence (0).
+const DYNAMIC_RANGE_DB = 50;
+
+const toLogGain = (volume: number): number => {
+  if (!Number.isFinite(volume) || volume <= 0) return 0;
+  if (volume >= 1) return 1;
+  return 10 ** ((-DYNAMIC_RANGE_DB * (1 - volume)) / 20);
+};
+
+const fromLogGain = (gain: number): number => {
+  if (!Number.isFinite(gain) || gain <= 0) return 0;
+  if (gain >= 1) return 1;
+  const dbOffset = (20 * Math.log10(gain)) / DYNAMIC_RANGE_DB;
+  return Math.max(0, 1 + dbOffset);
+};
+
 export default createPlugin({
   name: () => t('plugins.exponential-volume.name'),
   description: () => t('plugins.exponential-volume.description'),
-  restartNeeded: true,
+  restartNeeded: false,
   config: {
     enabled: false,
   },
   renderer: {
-    onPlayerApiReady(playerApi) {
-      const syncVolume = (playerApi: MusicPlayer) => {
-        if (playerApi.getPlayerState() === 3) {
-          setTimeout(() => syncVolume(playerApi), 0);
-          return;
-        }
+    originalDescriptor: undefined as PropertyDescriptor | undefined,
+    storedOriginalVolumes: new WeakMap<HTMLMediaElement, number>(),
+    lastSource: null as MediaElementAudioSourceNode | null,
+    lastContext: null as AudioContext | null,
+    gainNode: null as GainNode | null,
+    audioCanPlayHandler: null as
+      | ((event: CustomEvent<Compressor>) => void)
+      | null,
 
-        playerApi.setVolume(playerApi.getVolume());
-      };
+    onPlayerApiReady(playerApi: MusicPlayer) {
+      const video = document.querySelector<HTMLMediaElement>('video');
+      const descriptor =
+        this.originalDescriptor ??
+        Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'volume');
+      if (!descriptor) return;
+      this.originalDescriptor = descriptor;
 
-      // "fix volume ratio 0.4" by Marco Pfeiffer
-      // https://bit.ly/4nMu2WF
+      // Capture the current linear volume before redefining the accessor so
+      // initial playback does not jump up from inverse-curve conversion.
+      if (video) {
+        const currentNative =
+          (descriptor.get?.call(video) as number | undefined) ??
+          playerApi.getVolume() / 100;
+        this.storedOriginalVolumes.set(video, currentNative);
+      }
 
-      // Manipulation exponent, higher value = lower volume
-      // 3 is the value used by pulseaudio, which Barteks2x figured out this gist here: https://gist.github.com/Barteks2x/a4e189a36a10c159bb1644ffca21c02a
-      // 0.05 (or 5%) is the lowest you can select in the UI which with an exponent of 3 becomes 0.000125 or 0.0125%
-      const EXPONENT = 3;
+      const storedOriginalVolumes = this.storedOriginalVolumes;
+      const getChainState = () => ({
+        gainNode: this.gainNode,
+        audioContext: this.lastContext,
+        mainVideo: document.querySelector<HTMLMediaElement>('video'),
+      });
 
-      const storedOriginalVolumes = new WeakMap<HTMLMediaElement, number>();
-      const propertyDescriptor = Object.getOwnPropertyDescriptor(
-        HTMLMediaElement.prototype,
-        'volume',
-      );
       Object.defineProperty(HTMLMediaElement.prototype, 'volume', {
+        configurable: true,
+        enumerable: descriptor.enumerable ?? true,
         get(this: HTMLMediaElement) {
-          const lowVolume =
-            (propertyDescriptor?.get?.call(this) as number) ?? 0;
-          const calculatedOriginalVolume = lowVolume ** (1 / EXPONENT);
+          const stored = storedOriginalVolumes.get(this);
+          if (stored !== undefined) return stored;
 
-          // The calculated value has some accuracy issues which can lead to problems for implementations that expect exact values.
-          // To avoid this, I'll store the unmodified volume to return it when read here.
-          // This mostly solves the issue, but the initial read has no stored value and the volume can also change though external influences.
-          // To avoid ill effects, I check if the stored volume is somewhere in the same range as the calculated volume.
-          const storedOriginalVolume = storedOriginalVolumes.get(this) ?? 0;
-          const storedDeviation = Math.abs(
-            storedOriginalVolume - calculatedOriginalVolume,
-          );
-
-          return storedDeviation < 0.01
-            ? storedOriginalVolume
-            : calculatedOriginalVolume;
+          const nativeVol = (descriptor.get?.call(this) as number) ?? 0;
+          return fromLogGain(nativeVol);
         },
         set(this: HTMLMediaElement, originalVolume: number) {
-          const lowVolume = originalVolume ** EXPONENT;
-          storedOriginalVolumes.set(this, originalVolume);
-          propertyDescriptor?.set?.call(this, lowVolume);
+          const clamped = Number.isFinite(originalVolume)
+            ? Math.min(1, Math.max(0, originalVolume))
+            : 0;
+          storedOriginalVolumes.set(this, clamped);
+
+          const gain = toLogGain(clamped);
+          const { gainNode, audioContext, mainVideo } = getChainState();
+          if (gainNode && audioContext && this === mainVideo) {
+            descriptor.set?.call(this, clamped > 0 ? 1 : 0);
+            gainNode.gain.setTargetAtTime(
+              gain,
+              audioContext.currentTime,
+              0.015,
+            );
+          } else {
+            descriptor.set?.call(this, gain);
+          }
         },
       });
-      syncVolume(playerApi);
+
+      this.audioCanPlayHandler = ({
+        detail: { audioSource, audioContext },
+      }: CustomEvent<Compressor>) => {
+        if (this.lastContext !== audioContext || !this.gainNode) {
+          this.gainNode = audioContext.createGain();
+        }
+        this.lastSource = audioSource;
+        this.lastContext = audioContext;
+
+        const targetVideo = document.querySelector<HTMLMediaElement>('video');
+        const currentVol =
+          (targetVideo && storedOriginalVolumes.get(targetVideo)) ??
+          playerApi.getVolume() / 100;
+
+        this.gainNode.gain.setValueAtTime(
+          toLogGain(currentVol),
+          audioContext.currentTime,
+        );
+        setAudioChainSegment(
+          audioSource,
+          audioContext,
+          'exponential-volume',
+          this.gainNode,
+          this.gainNode,
+          100,
+        );
+        if (targetVideo) {
+          descriptor.set?.call(targetVideo, currentVol > 0 ? 1 : 0);
+        }
+      };
+
+      document.addEventListener(
+        'peard:audio-can-play',
+        this.audioCanPlayHandler as EventListener,
+        { passive: true },
+      );
+
+      if (video) {
+        const initial = storedOriginalVolumes.get(video) ?? 1;
+        descriptor.set?.call(video, toLogGain(initial));
+      }
+    },
+
+    stop() {
+      if (this.audioCanPlayHandler) {
+        document.removeEventListener(
+          'peard:audio-can-play',
+          this.audioCanPlayHandler as EventListener,
+        );
+        this.audioCanPlayHandler = null;
+      }
+
+      if (this.lastSource && this.lastContext) {
+        setAudioChainSegment(
+          this.lastSource,
+          this.lastContext,
+          'exponential-volume',
+        );
+      }
+      this.gainNode = null;
+      this.lastSource = null;
+      this.lastContext = null;
+
+      const video = document.querySelector<HTMLMediaElement>('video');
+      const restoredVol = video
+        ? this.storedOriginalVolumes.get(video)
+        : undefined;
+
+      if (this.originalDescriptor) {
+        Object.defineProperty(
+          HTMLMediaElement.prototype,
+          'volume',
+          this.originalDescriptor,
+        );
+        if (video && restoredVol !== undefined) {
+          this.originalDescriptor.set?.call(video, restoredVol);
+        }
+        this.originalDescriptor = undefined;
+      }
     },
   },
 });

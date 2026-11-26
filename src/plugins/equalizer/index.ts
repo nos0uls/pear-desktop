@@ -1,4 +1,5 @@
 import { t } from '@/i18n';
+import { setAudioChainSegment } from '@/plugins/utils/renderer';
 import { createPlugin } from '@/utils';
 
 import {
@@ -10,6 +11,7 @@ import {
 
 import type { MenuTemplate } from '@/menu';
 import type { MenuContext } from '@/types/contexts';
+import type { MusicPlayer } from '@/types/music-player';
 
 export type EqualizerPluginConfig = {
   enabled: boolean;
@@ -18,6 +20,63 @@ export type EqualizerPluginConfig = {
 };
 
 let appliedFilters: BiquadFilterNode[] = [];
+let chainSource: MediaElementAudioSourceNode | null = null;
+let chainContext: AudioContext | null = null;
+let currentConfig: EqualizerPluginConfig | null = null;
+
+const applyFilters = () => {
+  // Rebuild from scratch — the chain segment is replaced by id and stale
+  // filter nodes must not linger between rebuilds
+  appliedFilters.forEach((filter) => filter.disconnect());
+  appliedFilters = [];
+
+  const config = currentConfig;
+  if (!chainSource || !chainContext || !config) return;
+
+  const filtersToApply = config.filters.concat(
+    defaultPresets
+      .filter((preset) => config.presets[preset])
+      .map((preset) => presetConfigs[preset]),
+  );
+
+  appliedFilters = filtersToApply.map((filter) => {
+    const biquadFilter = chainContext!.createBiquadFilter();
+    biquadFilter.type = filter.type;
+    biquadFilter.frequency.value = filter.frequency; // filter frequency in Hz
+    biquadFilter.Q.value = filter.Q;
+    biquadFilter.gain.value = filter.gain; // filter gain in dB
+    return biquadFilter;
+  });
+
+  if (appliedFilters.length === 0) {
+    setAudioChainSegment(chainSource, chainContext, 'equalizer');
+    return;
+  }
+
+  // Wire the filters in series instead of each in parallel to the
+  // destination — parallel paths used to sum with the dry signal
+  // (+6 dB per filter) and clip
+  for (let i = 1; i < appliedFilters.length; i++) {
+    appliedFilters[i - 1].connect(appliedFilters[i]);
+  }
+
+  setAudioChainSegment(
+    chainSource,
+    chainContext,
+    'equalizer',
+    appliedFilters[0],
+    appliedFilters[appliedFilters.length - 1],
+    10,
+  );
+};
+
+const audioCanPlayListener = ({
+  detail: { audioSource, audioContext },
+}: CustomEvent<Compressor>) => {
+  chainSource = audioSource;
+  chainContext = audioContext;
+  applyFilters();
+};
 
 export default createPlugin({
   name: () => t('plugins.equalizer.name'),
@@ -53,36 +112,42 @@ export default createPlugin({
     ];
   },
   renderer: {
+    onPlayerApiReady(playerApi: MusicPlayer) {
+      // Enabled mid-track: no can-play event until the next track —
+      // reload the current one so the chain picks it up immediately
+      if (playerApi.getPlayerState() === 1 && !chainContext) {
+        playerApi.loadVideoById(
+          playerApi.getPlayerResponse().videoDetails.videoId,
+          playerApi.getCurrentTime(),
+          playerApi.getUserPlaybackQualityPreference(),
+        );
+      }
+    },
     async start({ getConfig }) {
-      const config = await getConfig();
-
-      document.addEventListener(
-        'peard:audio-can-play',
-        ({ detail: { audioSource, audioContext } }) => {
-          const filtersToApply = config.filters.concat(
-            defaultPresets
-              .filter((preset) => config.presets[preset])
-              .map((preset) => presetConfigs[preset]),
-          );
-          filtersToApply.forEach((filter) => {
-            const biquadFilter = audioContext.createBiquadFilter();
-            biquadFilter.type = filter.type;
-            biquadFilter.frequency.value = filter.frequency; // filter frequency in Hz
-            biquadFilter.Q.value = filter.Q;
-            biquadFilter.gain.value = filter.gain; // filter gain in dB
-
-            audioSource.connect(biquadFilter);
-            biquadFilter.connect(audioContext.destination);
-
-            appliedFilters.push(biquadFilter);
-          });
-        },
-        { once: true, passive: true },
-      );
+      currentConfig = await getConfig();
+      document.addEventListener('peard:audio-can-play', audioCanPlayListener, {
+        passive: true,
+      });
+      // chainSource/chainContext survive stop() — re-enable applies the
+      // segment right away instead of waiting for the next track
+      applyFilters();
     },
     stop() {
+      document.removeEventListener(
+        'peard:audio-can-play',
+        audioCanPlayListener,
+      );
+
+      if (chainSource && chainContext) {
+        setAudioChainSegment(chainSource, chainContext, 'equalizer');
+      }
       appliedFilters.forEach((filter) => filter.disconnect());
       appliedFilters = [];
+      currentConfig = null;
+    },
+    onConfigChange(config) {
+      currentConfig = config;
+      applyFilters();
     },
   },
 });
