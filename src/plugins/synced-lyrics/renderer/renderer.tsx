@@ -21,11 +21,14 @@ import { reactiveOwner } from './reactive-root';
 import { currentLyrics } from './store';
 import { selectors } from './utils';
 
-import type { LineLyrics, SyncedLyricsPluginConfig } from '../types';
+import { config, setConfig } from '../providers/env';
+
+import type { LineLyrics } from '../types';
+
+// Re-exported so existing imports from './renderer' keep working
+export { config, setConfig };
 
 export const [isVisible, setIsVisible] = createSignal<boolean>(false);
-export const [config, setConfig] =
-  createSignal<SyncedLyricsPluginConfig | null>(null);
 
 runWithOwner(reactiveOwner, () => {
   createEffect(() => {
@@ -151,10 +154,9 @@ export const LyricsRenderer = () => {
   const tab = document.querySelector<HTMLElement>(selectors.body.tabRenderer)!;
 
   let mouseCoord = 0;
-  const mousemoveListener = (e: Event) => {
-    if ('clientY' in e) {
-      mouseCoord = (e as MouseEvent).clientY;
-    }
+  let pickerUpdatePending = false;
+  const updatePicker = () => {
+    pickerUpdatePending = false;
 
     const { top } = tab.getBoundingClientRect();
     const { clientHeight: height } = stickyRef()!;
@@ -171,6 +173,18 @@ export const LyricsRenderer = () => {
     } else {
       // picker hidden
       stickyRef()!.style.setProperty('--lyrics-picker-top', `-${height}px`);
+    }
+  };
+  const mousemoveListener = (e: Event) => {
+    if ('clientY' in e) {
+      mouseCoord = (e as MouseEvent).clientY;
+    }
+
+    // Layout reads are deferred to the next frame instead of running on
+    // every mousemove/scroll event
+    if (!pickerUpdatePending) {
+      pickerUpdatePending = true;
+      requestAnimationFrame(updatePicker);
     }
   };
 

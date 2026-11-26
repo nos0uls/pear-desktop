@@ -51,7 +51,10 @@ type SearchCacheData = Record<ProviderName, ProviderState>;
 interface SearchCache {
   state: 'loading' | 'done';
   data: SearchCacheData;
+  waiters?: (() => void)[];
 }
+
+const SEARCH_CACHE_MAX = 100;
 
 // TODO: Maybe use localStorage for the cache.
 const searchCache = new Map<VideoId, SearchCache>();
@@ -60,16 +63,17 @@ export const fetchLyrics = (info: SongInfo) => {
     const cache = searchCache.get(info.videoId)!;
 
     if (cache.state === 'loading') {
-      setTimeout(() => {
-        fetchLyrics(info);
-      });
+      // Re-run once the in-flight search settles instead of spin-polling
+      (cache.waiters ??= []).push(() => fetchLyrics(info));
       return;
     }
 
     if (getSongInfo().videoId === info.videoId) {
       setLyricsStore('lyrics', () => {
         // weird bug with solid-js
-        return JSON.parse(JSON.stringify(cache.data)) as typeof cache.data;
+        // structuredClone keeps `Infinity` durations and `Error` objects,
+        // unlike a JSON round-trip
+        return structuredClone(cache.data);
       });
     }
 
@@ -81,11 +85,17 @@ export const fetchLyrics = (info: SongInfo) => {
     data: initialData(),
   };
 
+  if (searchCache.size >= SEARCH_CACHE_MAX) {
+    // Evict the oldest entry to bound memory usage
+    searchCache.delete(searchCache.keys().next().value!);
+  }
   searchCache.set(info.videoId, cache);
   if (getSongInfo().videoId === info.videoId) {
     setLyricsStore('lyrics', () => {
       // weird bug with solid-js
-      return JSON.parse(JSON.stringify(cache.data)) as typeof cache.data;
+      // structuredClone keeps `Infinity` durations and `Error` objects,
+      // unlike a JSON round-trip
+      return structuredClone(cache.data);
     });
   }
 
@@ -140,7 +150,9 @@ export const fetchLyrics = (info: SongInfo) => {
 
   Promise.allSettled(tasks).then(() => {
     cache.state = 'done';
-    searchCache.set(info.videoId, cache);
+    const waiters = cache.waiters;
+    cache.waiters = undefined;
+    waiters?.forEach((waiter) => waiter());
   });
 };
 
@@ -161,6 +173,14 @@ export const retrySearch = (provider: ProviderName, info: SongInfo) => {
   providers[provider]
     .search(info)
     .then((res) => {
+      // Keep the per-video cache in sync — otherwise a later fetchLyrics
+      // for this videoId resurrects the stale error state
+      const pCache = searchCache.get(info.videoId)?.data[provider];
+      if (pCache) {
+        pCache.state = 'done';
+        pCache.data = res;
+        pCache.error = null;
+      }
       setLyricsStore('lyrics', (old) => {
         return {
           ...old,
@@ -169,10 +189,16 @@ export const retrySearch = (provider: ProviderName, info: SongInfo) => {
       });
     })
     .catch((error) => {
+      const err = error instanceof Error ? error : new Error(String(error));
+      const pCache = searchCache.get(info.videoId)?.data[provider];
+      if (pCache) {
+        pCache.state = 'error';
+        pCache.error = err;
+      }
       setLyricsStore('lyrics', (old) => {
         return {
           ...old,
-          [provider]: { state: 'error', data: null, error },
+          [provider]: { state: 'error', data: null, error: err },
         };
       });
     });

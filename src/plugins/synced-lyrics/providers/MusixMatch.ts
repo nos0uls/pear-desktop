@@ -1,7 +1,8 @@
 import * as z from 'zod';
 
+import { netFetch } from './env';
+
 import { LRC } from '../parsers/lrc';
-import { netFetch } from '../renderer';
 
 import type { LyricProvider, LyricResult, SearchSongInfo } from '../types';
 
@@ -152,9 +153,9 @@ class MusixMatchAPI {
     return api;
   }
 
-  public async reinit() {
+  public async reinit(force = false) {
     const [{ status }] = await Promise.allSettled([this.initPromise]);
-    if (status === 'rejected') {
+    if (force || status === 'rejected') {
       localStorage.removeItem(this.key);
       this.initPromise = this.init();
       await this.initPromise;
@@ -170,7 +171,13 @@ class MusixMatchAPI {
         ? z.infer<(typeof ResponseSchema)[T]>
         : unknown;
     },
-  >(endpoint: T, params: Params[T]): Promise<R> {
+  >(
+    endpoint: T,
+    params: Params[T],
+    // A 401 forces a re-init + retry; bound it so a persistently rejected
+    // token can't recurse forever
+    retries = 1,
+  ): Promise<R> {
     await this.initPromise;
     if (!this.token) throw new Error('Token not initialized');
 
@@ -200,8 +207,13 @@ class MusixMatchAPI {
       'status_code' in response.message.header && typeof response.message.header.status_code === 'number' &&
       response.message.header.status_code === 401
     ) {
-      await this.reinit();
-      return this.query(endpoint, params);
+      if (retries <= 0) {
+        throw new Error('MusixMatch API returned 401 after token refresh');
+      }
+
+      // The server rejected the (still cached) token — force a fresh init
+      await this.reinit(true);
+      return this.query(endpoint, params, retries - 1);
     }
 
     const parsed = z
@@ -246,7 +258,9 @@ class MusixMatchAPI {
 
     localStorage.setItem(
       this.key,
-      JSON.stringify({ token: this.token, expires: Date.now() + 60 * 1000 }),
+      // 10 min — a 60s TTL forced a token.get round-trip on nearly every
+      // search; a stale token only costs one 401 retry anyway
+      JSON.stringify({ token: this.token, expires: Date.now() + 600_000 }),
     );
   }
 

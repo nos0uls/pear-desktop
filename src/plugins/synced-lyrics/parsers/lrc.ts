@@ -17,11 +17,13 @@ interface LRC {
 }
 
 const tagRegex = /^\[(?<tag>\w+):\s*(?<value>.+?)\s*\]$/;
+// The centiseconds part is optional: lines like `[01:23]` are valid LRC
 // prettier-ignore
-const timestampRegex = /^\[(?<minutes>\d+):(?<seconds>\d+)\.(?<centiseconds>\d+)\]/m;
+const timestampRegex = /^\[(?<minutes>\d+):(?<seconds>\d+)(?:\.(?<centiseconds>\d+))?\]/m;
 
+// `[^<]*` (not `\w+`) so non-latin words and apostrophes aren't cut off
 // prettier-ignore
-const wordRegex = /<(?<minutes>\d+):(?<seconds>\d+)\.(?<centiseconds>\d+)> *(?<word>\w+)/g;
+const wordRegex = /<(?<minutes>\d+):(?<seconds>\d+)(?:\.(?<centiseconds>\d+))?>\s*(?<word>[^<]*)/g;
 
 export const LRC = {
   parse: (text: string): LRC => {
@@ -40,14 +42,13 @@ export const LRC = {
       let match: Record<string, string> | undefined;
       while ((match = line.match(timestampRegex)?.groups)) {
         const { minutes, seconds, centiseconds } = match;
-        const milliseconds = match.centiseconds.padEnd(3, '0');
-        const timeInMs =
-          ((parseInt(minutes) * 60) * 1000) +
-          (parseInt(seconds) * 1000) +
-          parseInt(milliseconds);
+        const milliseconds = (centiseconds ?? '0').padEnd(3, '0');
+        const minutesMs = parseInt(minutes) * 60 * 1000;
+        const secondsMs = parseInt(seconds) * 1000;
+        const timeInMs = minutesMs + secondsMs + parseInt(milliseconds);
 
         timestamps.push({
-          time: `${minutes}:${seconds}:${centiseconds}`,
+          time: `${minutes}:${seconds}:${centiseconds ?? '0'}`,
           timeInMs,
         });
 
@@ -58,7 +59,8 @@ export const LRC = {
         const tag = line.match(tagRegex)?.groups;
         if (tag) {
           if (tag.tag === 'offset') {
-            offset = parseInt(tag.value);
+            const parsed = parseInt(tag.value);
+            offset = Number.isFinite(parsed) ? parsed : 0;
             continue;
           }
 
@@ -73,14 +75,13 @@ export const LRC = {
       let text = line.trim();
       const words = Array.from(text.matchAll(wordRegex), ({ groups }) => {
         const { minutes, seconds, centiseconds, word } = groups!;
-        const milliseconds = centiseconds.padEnd(3, '0');
-        const timeInMs =
-          ((parseInt(minutes) * 60) * 1000) +
-          (parseInt(seconds) * 1000) +
-          parseInt(milliseconds);
+        const milliseconds = (centiseconds ?? '0').padEnd(3, '0');
+        const minutesMs = parseInt(minutes) * 60 * 1000;
+        const secondsMs = parseInt(seconds) * 1000;
+        const timeInMs = minutesMs + secondsMs + parseInt(milliseconds);
 
-        return { timeInMs, word };
-      });
+        return { timeInMs, word: word.trim() };
+      }).filter(({ word }) => word.length > 0);
 
       if (words.length) {
         text = words.map(({ word }) => word).join(' ');
@@ -98,11 +99,14 @@ export const LRC = {
     }
 
     lrc.lines.sort(({ timeInMs: timeA }, { timeInMs: timeB }) => timeA - timeB);
+    // Apply the `offset` tag to every line *before* computing durations —
+    // otherwise each duration is skewed by the offset
+    for (const line of lrc.lines) {
+      line.timeInMs += offset;
+    }
     for (let i = 0; i < lrc.lines.length; i++) {
       const current = lrc.lines[i];
       const next = lrc.lines[i + 1];
-
-      current.timeInMs += offset;
 
       if (next) {
         current.duration = next.timeInMs - current.timeInMs;

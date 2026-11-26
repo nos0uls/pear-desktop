@@ -5,14 +5,15 @@ import { romanize as esHangulRomanize } from 'es-hangul';
 import hanja from 'hanja';
 import Kuroshiro from 'kuroshiro';
 import KuromojiAnalyzer from 'kuroshiro-analyzer-kuromoji';
-import lazyVar from 'lazy-var';
 import { pinyin } from 'pinyin-pro';
 import { render } from 'solid-js/web';
 import { detect } from 'tinyld';
 
+import { getSongInfo } from '@/providers/song-info-front';
 import { waitForElement } from '@/utils/wait-for-element';
 
 import { LyricsRenderer, setIsVisible } from './renderer';
+import { fetchLyrics } from './store';
 
 export const selectors = {
   head: '#tabsContent > .tab-header:nth-of-type(2)',
@@ -22,9 +23,19 @@ export const selectors = {
   },
 };
 
+// Set once the lyrics tab is opened for the first time — lyrics fetching and
+// the timestamp ticker only make sense after that
+export let lyricsTabSeen = false;
+
 export const tabStates: Record<string, () => void> = {
   true: async () => {
     setIsVisible(true);
+
+    if (!lyricsTabSeen) {
+      lyricsTabSeen = true;
+      // Populate lyrics for the currently playing song on first open
+      fetchLyrics(getSongInfo());
+    }
 
     let container = document.querySelector('#synced-lyrics-container');
     if (container) return;
@@ -146,7 +157,23 @@ const shinjitai = [
 ].map((codePoint) => String.fromCodePoint(codePoint));
 const shinjitaiRegex = new RegExp(`[${shinjitai.join('')}]`);
 
-const kuroshiro = lazyVar.lazy(async () => {
+// Memoizes the factory's in-flight promise. Unlike `lazy-var`, a rejected
+// attempt is not cached, so the next get() calls the factory again instead
+// of hanging forever on the poisoned queue.
+function lazyRetry<T>(factory: () => Promise<T>) {
+  let promise: Promise<T> | null = null;
+  return {
+    get: () => {
+      promise ??= factory().catch((error: unknown) => {
+        promise = null;
+        throw error;
+      });
+      return promise;
+    },
+  };
+}
+
+const kuroshiro = lazyRetry(async () => {
   const _kuroshiro = new Kuroshiro();
   await _kuroshiro.init(
     new KuromojiAnalyzer({
@@ -244,7 +271,27 @@ const handlers: Record<string, (line: string) => Promise<string> | string> = {
   hi: romanizeHindi,
 };
 
-export const romanize = async (line: string) => {
+const ROMANIZE_CACHE_MAX = 2000;
+const romanizeCache = new Map<string, Promise<string>>();
+
+export const romanize = (line: string): Promise<string> => {
+  let cached = romanizeCache.get(line);
+  if (!cached) {
+    if (romanizeCache.size >= ROMANIZE_CACHE_MAX) {
+      romanizeCache.delete(romanizeCache.keys().next().value!);
+    }
+    cached = romanizeUncached(line).catch((error: unknown) => {
+      // A transient failure (e.g. kuroshiro CDN fetch) must not poison
+      // the line forever — drop the rejection so the next call retries
+      romanizeCache.delete(line);
+      throw error;
+    });
+    romanizeCache.set(line, cached);
+  }
+  return cached;
+};
+
+const romanizeUncached = async (line: string) => {
   const lang = detect(line);
 
   const handler = handlers[lang];

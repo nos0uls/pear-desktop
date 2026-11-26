@@ -2,20 +2,19 @@ import { createRenderer } from '@/utils';
 import { waitForElement } from '@/utils/wait-for-element';
 
 import { disposeReactiveRoot } from './reactive-root';
-import { setConfig, setCurrentTime } from './renderer';
+import { isVisible, setConfig, setCurrentTime } from './renderer';
 import { fetchLyrics } from './store';
-import { selectors, tabStates } from './utils';
+import { lyricsTabSeen, selectors, tabStates } from './utils';
+
+import { _ytAPI, setNetFetch, setYtAPI } from '../providers/env';
 
 import type { SyncedLyricsPluginConfig } from '../types';
 import type { SongInfo } from '@/providers/song-info';
 import type { RendererContext } from '@/types/contexts';
 import type { MusicPlayer } from '@/types/music-player';
 
-export let _ytAPI: MusicPlayer | null = null;
-export let netFetch: (
-  url: string,
-  init?: RequestInit,
-) => Promise<[number, string, Record<string, string>]>;
+// Re-exported for renderer components that still import it from here
+export { _ytAPI };
 
 export const renderer = createRenderer<
   {
@@ -23,6 +22,7 @@ export const renderer = createRenderer<
     observer?: MutationObserver;
     videoDataChange: () => Promise<void>;
     updateTimestampInterval?: NodeJS.Timeout | string | number;
+    songInfoListener?: (event: unknown, info: SongInfo) => void;
   },
   SyncedLyricsPluginConfig
 >({
@@ -46,7 +46,7 @@ export const renderer = createRenderer<
   },
 
   async onPlayerApiReady(api: MusicPlayer) {
-    _ytAPI = api;
+    setYtAPI(api);
 
     api.addEventListener('videodatachange', this.videoDataChange);
 
@@ -54,10 +54,10 @@ export const renderer = createRenderer<
   },
   async videoDataChange() {
     if (!this.updateTimestampInterval) {
-      this.updateTimestampInterval = setInterval(
-        () => setCurrentTime((_ytAPI?.getCurrentTime() ?? 0) * 1000),
-        100,
-      );
+      this.updateTimestampInterval = setInterval(() => {
+        if (!isVisible()) return;
+        setCurrentTime((_ytAPI?.getCurrentTime() ?? 0) * 1000);
+      }, 100);
     }
 
     // prettier-ignore
@@ -76,16 +76,32 @@ export const renderer = createRenderer<
   },
 
   async start(ctx: RendererContext<SyncedLyricsPluginConfig>) {
-    netFetch = ctx.ipc.invoke.bind(ctx.ipc, 'synced-lyrics:fetch');
+    setNetFetch(ctx.ipc.invoke.bind(ctx.ipc, 'synced-lyrics:fetch'));
 
     setConfig(await ctx.getConfig());
 
-    ctx.ipc.on('peard:update-song-info', (info: SongInfo) => {
-      fetchLyrics(info);
-    });
+    this.songInfoListener = (_event: unknown, info: SongInfo) => {
+      // Don't hit all lyric providers until the lyrics tab is actually opened
+      if (lyricsTabSeen) fetchLyrics(info);
+    };
+    window.ipcRenderer.on('peard:update-song-info', this.songInfoListener);
   },
 
   stop() {
+    if (this.updateTimestampInterval) {
+      clearInterval(this.updateTimestampInterval as NodeJS.Timeout);
+      this.updateTimestampInterval = undefined;
+    }
+    this.observer?.disconnect();
+    _ytAPI?.removeEventListener('videodatachange', this.videoDataChange);
+    setYtAPI(null);
+    if (this.songInfoListener) {
+      window.ipcRenderer.removeListener(
+        'peard:update-song-info',
+        this.songInfoListener,
+      );
+      this.songInfoListener = undefined;
+    }
     disposeReactiveRoot();
   },
 });
