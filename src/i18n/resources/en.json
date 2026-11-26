@@ -617,7 +617,10 @@
     "music-together": {
       "description": "Share a playlist with others. When the host plays a song, everyone else will hear the same song",
       "dialog": {
-        "enter-host": "Enter Host ID"
+        "accept": "Accept",
+        "enter-host": "Enter Host ID",
+        "guest-request": "Allow {{name}} to join the session?",
+        "reject": "Reject"
       },
       "internal": {
         "save": "Save",

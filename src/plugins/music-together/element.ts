@@ -60,7 +60,15 @@ export const Popup = (props: PopupProps) => {
 
   document.body.append(popup);
 
-  return {
+  let closeTimeout: number | null = null;
+  const onClose = (event: MouseEvent) => {
+    const isPopupClick = event
+      .composedPath()
+      .some((element) => element === popup);
+    if (!isPopupClick) result.dismiss();
+  };
+
+  const result = {
     element: popup,
     container,
     items,
@@ -86,16 +94,10 @@ export const Popup = (props: PopupProps) => {
       popup.style.setProperty('opacity', '1');
       popup.style.setProperty('pointer-events', 'unset');
 
-      setTimeout(() => {
-        const onClose = (event: MouseEvent) => {
-          const isPopupClick = event
-            .composedPath()
-            .some((element) => element === popup);
-          if (!isPopupClick) {
-            this.dismiss();
-            document.removeEventListener('click', onClose);
-          }
-        };
+      document.removeEventListener('click', onClose);
+      if (typeof closeTimeout === 'number') clearTimeout(closeTimeout);
+      closeTimeout = window.setTimeout(() => {
+        closeTimeout = null;
         document.addEventListener('click', onClose);
       }, 16);
     },
@@ -111,8 +113,16 @@ export const Popup = (props: PopupProps) => {
     dismiss() {
       popup.style.setProperty('opacity', '0');
       popup.style.setProperty('pointer-events', 'none');
+
+      if (typeof closeTimeout === 'number') {
+        clearTimeout(closeTimeout);
+        closeTimeout = null;
+      }
+      document.removeEventListener('click', onClose);
     },
   };
+
+  return result;
 };
 
 type ItemRendererProps = {

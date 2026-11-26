@@ -314,13 +314,12 @@ export class Queue {
       if (!this.internalDispatch) {
         if (event.type === 'CLEAR') {
           this.ignoreFlag = true;
+          this._videoList = [];
           this.broadcast({
             type: 'CLEAR_QUEUE',
             payload: null,
           });
-          return;
-        }
-        if (event.type === 'ADD_ITEMS') {
+        } else if (event.type === 'ADD_ITEMS') {
           if (this.ignoreFlag) {
             this.ignoreFlag = false;
             const videoList = mapQueueItem(
@@ -359,14 +358,11 @@ export class Queue {
                   },
                 ],
               });
+              // the synthesized SET_INDEX is applied locally; remote peers
+              // receive it through the "after" chain instead
+              setTimeout(() => this.setIndex(index), 0);
             }
-          } else if (
-            (
-              event.payload as {
-                items: unknown[];
-              }
-            ).items.length === 1
-          ) {
+          } else {
             const videoList = mapQueueItem(
               (it) =>
                 ({
@@ -409,62 +405,66 @@ export class Queue {
               },
             });
           }
-
-          return;
-        }
-
-        if (event.type === 'MOVE_ITEM') {
+        } else if (event.type === 'MOVE_ITEM') {
+          const fromIndex = (
+            event.payload as {
+              fromIndex: number;
+            }
+          ).fromIndex;
+          const toIndex = (
+            event.payload as {
+              toIndex: number;
+            }
+          ).toIndex;
+          const data = this._videoList.splice(fromIndex, 1)[0];
+          this._videoList.splice(toIndex, 0, data);
           this.broadcast({
             type: 'MOVE_SONG',
             payload: {
-              fromIndex: (
-                event.payload as {
-                  fromIndex: number;
-                }
-              ).fromIndex,
-              toIndex: (
-                event.payload as {
-                  toIndex: number;
-                }
-              ).toIndex,
+              fromIndex,
+              toIndex,
             },
           });
-          return;
-        }
-        if (event.type === 'REMOVE_ITEM') {
+          setTimeout(() => {
+            this.initQueue();
+            this.syncQueueOwner();
+          }, 0);
+        } else if (event.type === 'REMOVE_ITEM') {
+          this._videoList.splice(event.payload as number, 1);
           this.broadcast({
             type: 'REMOVE_SONG',
             payload: {
               index: event.payload as number,
             },
           });
-          return;
-        }
-        if (event.type === 'SET_INDEX') {
+          setTimeout(() => {
+            this.initQueue();
+            this.syncQueueOwner();
+          }, 0);
+        } else if (event.type === 'SET_INDEX') {
           this.broadcast({
             type: 'SYNC_PROGRESS',
             payload: {
               index: event.payload as number,
             },
           });
-          return;
-        }
-
-        if (event.type === 'SET_HEADER') event.payload = getHeaderPayload();
-        if (event.type === 'ADD_STEERING_CHIPS') {
-          event.type = 'CLEAR_STEERING_CHIPS';
-          event.payload = undefined;
-        }
-        if (event.type === 'SET_PLAYER_UI_STATE') {
-          if (
-            (event.payload as string) === 'INACTIVE' &&
-            this.videoList.length > 0
-          ) {
-            return;
+        } else {
+          if (event.type === 'SET_HEADER') event.payload = getHeaderPayload();
+          if (event.type === 'ADD_STEERING_CHIPS') {
+            event.type = 'CLEAR_STEERING_CHIPS';
+            event.payload = undefined;
           }
+          if (event.type === 'SET_PLAYER_UI_STATE') {
+            if (
+              (event.payload as string) === 'INACTIVE' &&
+              this.videoList.length > 0
+            ) {
+              return;
+            }
+          }
+          if (event.type === 'HAS_SHOWN_AUTOPLAY') return;
+          if (event.type === 'ADD_AUTOMIX_ITEMS') return;
         }
-        if (event.type === 'HAS_SHOWN_AUTOPLAY') return;
-        if (event.type === 'ADD_AUTOMIX_ITEMS') return;
       }
 
       const fakeContext = {

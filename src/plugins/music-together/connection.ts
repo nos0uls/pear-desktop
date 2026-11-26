@@ -15,6 +15,7 @@ export type ConnectionEventMap = {
   REMOVE_SONG: { index: number };
   MOVE_SONG: { fromIndex: number; toIndex: number };
   SET_INDEX: { index: number };
+  WELCOME: null;
   IDENTIFY: { profile: Profile } | undefined;
   SYNC_PROFILE: { profiles: Record<string, Profile> } | undefined;
   SYNC_QUEUE: { videoList: VideoData[] } | undefined;
@@ -62,6 +63,7 @@ export class Connection {
   private waitOpen: PromiseUtil<string> = {} as PromiseUtil<string>;
   private listeners: ConnectionListener[] = [];
   private connectionListeners: ((connection?: DataConnection) => void)[] = [];
+  private approvalHandler?: (conn: DataConnection) => Promise<boolean>;
 
   constructor() {
     this.peer = new Peer({
@@ -101,9 +103,12 @@ export class Connection {
     });
 
     this.peer.on('connection', async (conn) => {
-      this._mode = 'host';
+      // Only actual hosts accept guests — a stray inbound connection on a
+      // guest's Peer must not flip it into host mode
+      if (this.approvalHandler) this._mode = 'host';
       try {
-        await this.registerConnection(conn);
+        // incoming connections are activated only after the host approves them
+        await this.registerConnection(conn, true);
       } catch {
         // ignore
       }
@@ -143,10 +148,11 @@ export class Connection {
     return this.waitOpen.promise;
   }
 
-  async connect(id: string) {
+  async connect(id: string, metadata?: unknown) {
     this._mode = 'guest';
     const conn = this.peer.connect(id, {
       reliable: true,
+      metadata,
     });
 
     const unavailable = new Promise<never>((_, reject) => {
@@ -161,8 +167,14 @@ export class Connection {
       conn.once('close', () => this.peer.off('error', onError));
     });
 
-    await Promise.race([this.registerConnection(conn), unavailable]);
-    return conn;
+    try {
+      await Promise.race([this.registerConnection(conn), unavailable]);
+      return conn;
+    } catch (err) {
+      // A dead session must not leave the UI stuck in guest mode
+      this._mode = 'disconnected';
+      throw err;
+    }
   }
 
   disconnect() {
@@ -199,11 +211,25 @@ export class Connection {
     type: Event,
     payload: ConnectionEventMap[Event],
     after?: ConnectionEventUnion[],
+    exclude?: DataConnection | null,
   ) {
     await Promise.all(
-      this.getConnections().map(
-        (conn) => conn.send({ type, payload, after }) ?? Promise.resolve(),
-      ),
+      this.getConnections()
+        .filter((conn) => conn !== exclude)
+        .map(async (conn) => {
+          try {
+            await (conn.send({ type, payload, after }) ?? Promise.resolve());
+          } catch (err) {
+            // a single broken connection must not fail the whole broadcast
+            console.warn(
+              'Music Together: failed to send event',
+              type,
+              'to',
+              conn.peer,
+              err,
+            );
+          }
+        }),
     );
   }
 
@@ -215,6 +241,12 @@ export class Connection {
 
   public onConnections(listener: (connections?: DataConnection) => void) {
     this.connectionListeners.push(listener);
+  }
+
+  public onConnectionRequest(
+    handler: (conn: DataConnection) => Promise<boolean>,
+  ) {
+    this.approvalHandler = handler;
   }
 
   /* privates */
@@ -256,14 +288,23 @@ export class Connection {
     this.connectionListeners = [];
   }
 
-  private async registerConnection(conn: DataConnection) {
+  private async registerConnection(
+    conn: DataConnection,
+    requireApproval = false,
+  ) {
     return new Promise<DataConnection>((resolve, reject) => {
-      conn.on('open', () => {
-        this.connections[conn.connectionId] = conn;
-        resolve(conn);
-        this.connectionListeners.forEach((listener) => listener(conn));
+      let welcomeTimer: ReturnType<typeof setTimeout> | undefined;
+      let approvalTimer: ReturnType<typeof setTimeout> | undefined;
+      const clearTimers = () => {
+        clearTimeout(welcomeTimer);
+        clearTimeout(approvalTimer);
+      };
 
-        conn.on('data', (data) => {
+      conn.on('open', () => {
+        let approved = false;
+        const buffered: unknown[] = [];
+
+        const handleData = (data: unknown) => {
           if (
             !data ||
             typeof data !== 'object' ||
@@ -278,25 +319,97 @@ export class Connection {
           for (const listener of this.listeners) {
             listener(data as ConnectionEventUnion, conn);
           }
+        };
+
+        const activate = () => {
+          approved = true;
+          clearTimers();
+          this.connections[conn.connectionId] = conn;
+          resolve(conn);
+          this.connectionListeners.forEach((listener) => listener(conn));
+          for (const data of buffered.splice(0)) {
+            handleData(data);
+          }
+        };
+
+        // events from a not-yet-approved peer are buffered, never processed
+        conn.on('data', (data: unknown) => {
+          if (!approved) {
+            if (
+              !requireApproval &&
+              data !== null &&
+              typeof data === 'object' &&
+              (data as { type?: unknown }).type === 'WELCOME'
+            ) {
+              // The host's admission ack — release the buffer
+              activate();
+              return;
+            }
+            buffered.push(data);
+            return;
+          }
+          handleData(data);
         });
+
+        if (requireApproval) {
+          // An unanswered prompt must not buffer events forever
+          approvalTimer = setTimeout(() => {
+            conn.close();
+            reject(new Error('Music Together: approval timed out'));
+          }, 30_000);
+
+          Promise.resolve(this.approvalHandler?.(conn) ?? false)
+            .then((allowed) => {
+              clearTimeout(approvalTimer);
+              if (allowed && conn.open) {
+                activate();
+                // Guests buffer every event until this ack — without it
+                // they would consider themselves joined before approval
+                conn.send({ type: 'WELCOME', payload: null });
+              } else {
+                conn.close();
+                reject(
+                  new Error('Music Together: connection rejected by host'),
+                );
+              }
+            })
+            .catch((err: unknown) => {
+              conn.close();
+              reject(err instanceof Error ? err : new Error(String(err)));
+            });
+        } else {
+          // Guest side: hosts with an approval flow ack with WELCOME;
+          // older hosts don't — treat a still-open connection as accepted
+          // after a grace period so backwards compat isn't broken
+          welcomeTimer = setTimeout(() => {
+            if (!approved) activate();
+          }, 10_000);
+        }
       });
 
       const onClose = (
         err?: PeerError<`${DataConnectionErrorType | BaseConnectionErrorType}`>,
       ) => {
+        clearTimers();
         if (conn.open) {
           conn.close();
         }
 
+        const wasRegistered = conn.connectionId in this.connections;
         delete this.connections[conn.connectionId];
 
         if (err) {
-          if (err.type === 'connection-closed') {
-            this.connectionListeners.forEach((listener) => listener());
+          if (err.type === 'connection-closed' && wasRegistered) {
+            // isolate the failure to this connection only
+            this.connectionListeners.forEach((listener) => listener(conn));
           }
           reject(err);
-        } else {
+        } else if (wasRegistered) {
           this.connectionListeners.forEach((listener) => listener(conn));
+        } else {
+          reject(
+            new Error('Music Together: connection closed before activation'),
+          );
         }
       };
       conn.on('error', onClose);

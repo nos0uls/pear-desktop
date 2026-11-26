@@ -50,6 +50,11 @@ export default createPlugin<
     queue?: Queue;
     playerApi?: MusicPlayer;
     showPrompt: (title: string, label: string) => Promise<string>;
+    showConfirm: (
+      title: string,
+      label: string,
+      options: Record<string, string>,
+    ) => Promise<string | null>;
     popups: {
       host: ReturnType<typeof createHostPopup>;
       guest: ReturnType<typeof createGuestPopup>;
@@ -63,6 +68,8 @@ export default createPlugin<
     stateInterval?: number;
     updateNext: boolean;
     ignoreChange: boolean;
+    ignoreProgressUntil: number;
+    lastAppliedRemoteState?: number;
     rollbackInjector?: () => void;
     me?: Omit<Profile, 'id'>;
     profiles: Record<string, Profile>;
@@ -97,10 +104,26 @@ export default createPlugin<
         ...promptOptions(),
       }),
     );
+    ipc.handle(
+      'music-together:confirm',
+      async (
+        title: string,
+        label: string,
+        selectOptions: Record<string, string>,
+      ) =>
+        prompt({
+          title,
+          label,
+          type: 'select',
+          selectOptions,
+          ...promptOptions(),
+        }),
+    );
   },
   renderer: {
     updateNext: false,
     ignoreChange: false,
+    ignoreProgressUntil: 0,
     permission: 'playlist',
     popups: {} as {
       host: ReturnType<typeof createHostPopup>;
@@ -114,6 +137,7 @@ export default createPlugin<
     },
     profiles: {},
     showPrompt: () => Promise.resolve(''),
+    showConfirm: () => Promise.resolve(null),
     api: null,
 
     /* events */
@@ -149,6 +173,15 @@ export default createPlugin<
 
       const state = this.playerApi?.getPlayerState();
       if (state !== 1 && state !== 2) return;
+
+      // Suppress only the echo of a remotely applied state — a user's own
+      // pause/play within the window must still reach the host
+      if (
+        Date.now() < this.ignoreProgressUntil &&
+        state === this.lastAppliedRemoteState
+      ) {
+        return;
+      }
 
       await this.connection.broadcast('SYNC_PROGRESS', {
         // progress: this.playerApi?.getCurrentTime(),
@@ -207,177 +240,276 @@ export default createPlugin<
         }
       });
 
+      // incoming guests must be explicitly approved by the host
+      this.connection.onConnectionRequest(async (conn) => {
+        // IDENTIFY is buffered until approval — the guest's display name
+        // arrives as connection metadata instead
+        const metadata = conn.metadata as { name?: unknown } | undefined;
+        const metaName =
+          typeof metadata?.name === 'string' && metadata.name
+            ? metadata.name
+            : undefined;
+        const name = this.profiles[conn.peer]?.name ?? metaName ?? conn.peer;
+        const choice = await this.showConfirm(
+          t('plugins.music-together.name'),
+          t('plugins.music-together.dialog.guest-request', {
+            name,
+            defaultValue: `Allow ${name} to join the session?`,
+          }),
+          {
+            accept: t('plugins.music-together.dialog.accept', {
+              defaultValue: 'Accept',
+            }),
+            reject: t('plugins.music-together.dialog.reject', {
+              defaultValue: 'Reject',
+            }),
+          },
+        );
+        return choice === 'accept';
+      });
+
+      let resolveIgnore: number | null = null;
       const listener = async (
         event: ConnectionEventUnion,
         conn?: DataConnection | null,
       ) => {
         this.ignoreChange = true;
 
-        switch (event.type) {
-          case 'CLEAR_QUEUE': {
-            if (conn && this.permission === 'host-only') {
-              await this.connection?.broadcast('SYNC_QUEUE', {
-                videoList: this.queue?.videoList ?? [],
-              });
-              return;
-            }
+        try {
+          switch (event.type) {
+            case 'CLEAR_QUEUE': {
+              if (conn && this.permission === 'host-only') {
+                await this.connection?.broadcast('SYNC_QUEUE', {
+                  videoList: this.queue?.videoList ?? [],
+                });
+                return;
+              }
 
-            this.queue?.clear();
-            await this.connection?.broadcast('CLEAR_QUEUE', null);
-            break;
-          }
-          case 'SET_INDEX': {
-            this.queue?.setIndex(event.payload.index);
-            await this.connection?.broadcast('SET_INDEX', {
-              index: event.payload.index,
-            });
-            break;
-          }
-          case 'ADD_SONGS': {
-            if (conn && this.permission === 'host-only') {
-              await this.connection?.broadcast('SYNC_QUEUE', {
-                videoList: this.queue?.videoList ?? [],
-              });
-              return;
-            }
-
-            const videoList: VideoData[] = event.payload.videoList.map(
-              (it) => ({
-                ...it,
-                ownerId: it.ownerId ?? conn?.peer ?? this.connection!.id,
-              }),
-            );
-
-            await this.queue?.addVideos(videoList, event.payload.index);
-            await this.connection?.broadcast(
-              'ADD_SONGS',
-              {
-                ...event.payload,
-                videoList,
-              },
-              event.after,
-            );
-
-            const afterevent = event.after?.at(0);
-            if (afterevent?.type === 'SET_INDEX') {
-              this.queue?.setIndex(afterevent.payload.index);
-            }
-
-            break;
-          }
-          case 'REMOVE_SONG': {
-            if (conn && this.permission === 'host-only') {
-              await this.connection?.broadcast('SYNC_QUEUE', {
-                videoList: this.queue?.videoList ?? [],
-              });
-              return;
-            }
-
-            this.queue?.removeVideo(event.payload.index);
-            await this.connection?.broadcast('REMOVE_SONG', event.payload);
-            break;
-          }
-          case 'MOVE_SONG': {
-            if (conn && this.permission === 'host-only') {
-              await this.connection?.broadcast('SYNC_QUEUE', {
-                videoList: this.queue?.videoList ?? [],
-              });
-              break;
-            }
-
-            this.queue?.moveItem(
-              event.payload.fromIndex,
-              event.payload.toIndex,
-            );
-            await this.connection?.broadcast('MOVE_SONG', event.payload);
-            break;
-          }
-          case 'IDENTIFY': {
-            if (!event.payload || !conn) {
-              console.warn(
-                'Music Together [Host]: Received "IDENTIFY" event without payload or connection',
+              // local actions are already applied by the queue dispatch
+              // interceptor; remote ones are applied here and relayed to the
+              // other guests, excluding the sender to avoid echo
+              if (conn) this.queue?.clear();
+              await this.connection?.broadcast(
+                'CLEAR_QUEUE',
+                null,
+                undefined,
+                conn,
               );
               break;
             }
-
-            this.api?.toastService?.show(
-              t('plugins.music-together.toast.user-connected', {
-                name: event.payload.profile.name,
-              }),
-            );
-            this.putProfile(conn.peer, event.payload.profile);
-            break;
-          }
-          case 'SYNC_PROFILE': {
-            await this.connection?.broadcast('SYNC_PROFILE', {
-              profiles: this.profiles,
-            });
-
-            break;
-          }
-          case 'PERMISSION': {
-            await this.connection?.broadcast('PERMISSION', this.permission);
-            this.popups.guest.setPermission(this.permission);
-            this.popups.host.setPermission(this.permission);
-            this.popups.setting.setPermission(this.permission);
-            break;
-          }
-          case 'SYNC_QUEUE': {
-            await this.connection?.broadcast('SYNC_QUEUE', {
-              videoList: this.queue?.videoList ?? [],
-            });
-            break;
-          }
-          case 'SYNC_PROGRESS': {
-            let permissionLevel = 0;
-            if (this.permission === 'all') permissionLevel = 2;
-            if (this.permission === 'playlist') permissionLevel = 1;
-            if (this.permission === 'host-only') permissionLevel = 0;
-            if (!conn) permissionLevel = 3;
-
-            if (permissionLevel >= 2) {
-              if (typeof event.payload?.progress === 'number') {
-                const currentTime = this.playerApi?.getCurrentTime() ?? 0;
-                if (Math.abs(event.payload.progress - currentTime) > 3)
-                  this.playerApi?.seekTo(event.payload.progress);
+            case 'SET_INDEX': {
+              if (conn && this.permission === 'host-only') {
+                await this.connection?.broadcast('SYNC_QUEUE', {
+                  videoList: this.queue?.videoList ?? [],
+                });
+                return;
               }
-              if (this.playerApi?.getPlayerState() !== event.payload?.state) {
-                if (event.payload?.state === 2) this.playerApi?.pauseVideo();
-                if (event.payload?.state === 1) this.playerApi?.playVideo();
-              }
+
+              if (conn) this.queue?.setIndex(event.payload.index);
+              await this.connection?.broadcast(
+                'SET_INDEX',
+                {
+                  index: event.payload.index,
+                },
+                undefined,
+                conn,
+              );
+              break;
             }
-            if (permissionLevel >= 1) {
-              if (typeof event.payload?.index === 'number') {
-                const nowIndex = this.queue?.selectedIndex ?? 0;
+            case 'ADD_SONGS': {
+              if (conn && this.permission === 'host-only') {
+                await this.connection?.broadcast('SYNC_QUEUE', {
+                  videoList: this.queue?.videoList ?? [],
+                });
+                return;
+              }
 
-                if (nowIndex !== event.payload.index) {
-                  this.queue?.setIndex(event.payload.index);
+              const videoList: VideoData[] = event.payload.videoList.map(
+                (it) => ({
+                  ...it,
+                  ownerId: it.ownerId ?? conn?.peer ?? this.connection!.id,
+                }),
+              );
+
+              if (conn)
+                await this.queue?.addVideos(videoList, event.payload.index);
+              await this.connection?.broadcast(
+                'ADD_SONGS',
+                {
+                  ...event.payload,
+                  videoList,
+                },
+                event.after,
+                conn,
+              );
+
+              const afterevent = event.after?.shift();
+              if (afterevent?.type === 'SET_INDEX') {
+                this.queue?.setIndex(afterevent.payload.index);
+              }
+
+              break;
+            }
+            case 'REMOVE_SONG': {
+              if (conn && this.permission === 'host-only') {
+                await this.connection?.broadcast('SYNC_QUEUE', {
+                  videoList: this.queue?.videoList ?? [],
+                });
+                return;
+              }
+
+              if (conn) this.queue?.removeVideo(event.payload.index);
+              await this.connection?.broadcast(
+                'REMOVE_SONG',
+                event.payload,
+                undefined,
+                conn,
+              );
+              break;
+            }
+            case 'MOVE_SONG': {
+              if (conn && this.permission === 'host-only') {
+                await this.connection?.broadcast('SYNC_QUEUE', {
+                  videoList: this.queue?.videoList ?? [],
+                });
+                return;
+              }
+
+              if (conn)
+                this.queue?.moveItem(
+                  event.payload.fromIndex,
+                  event.payload.toIndex,
+                );
+              await this.connection?.broadcast(
+                'MOVE_SONG',
+                event.payload,
+                undefined,
+                conn,
+              );
+              break;
+            }
+            case 'IDENTIFY': {
+              if (!event.payload || !conn) {
+                console.warn(
+                  'Music Together [Host]: Received "IDENTIFY" event without payload or connection',
+                );
+                break;
+              }
+
+              this.api?.toastService?.show(
+                t('plugins.music-together.toast.user-connected', {
+                  name: event.payload.profile.name,
+                }),
+              );
+              this.putProfile(conn.peer, event.payload.profile);
+              break;
+            }
+            case 'SYNC_PROFILE': {
+              await this.connection?.broadcast('SYNC_PROFILE', {
+                profiles: this.profiles,
+              });
+
+              break;
+            }
+            case 'PERMISSION': {
+              await this.connection?.broadcast('PERMISSION', this.permission);
+              this.popups.guest.setPermission(this.permission);
+              this.popups.host.setPermission(this.permission);
+              this.popups.setting.setPermission(this.permission);
+              break;
+            }
+            case 'SYNC_QUEUE': {
+              await this.connection?.broadcast('SYNC_QUEUE', {
+                videoList: this.queue?.videoList ?? [],
+              });
+              break;
+            }
+            case 'SYNC_PROGRESS': {
+              let permissionLevel = 0;
+              if (this.permission === 'all') permissionLevel = 2;
+              if (this.permission === 'playlist') permissionLevel = 1;
+              if (this.permission === 'host-only') permissionLevel = 0;
+              if (!conn) permissionLevel = 3;
+
+              if (permissionLevel >= 2) {
+                if (typeof event.payload?.progress === 'number') {
+                  const currentTime = this.playerApi?.getCurrentTime() ?? 0;
+                  if (Math.abs(event.payload.progress - currentTime) > 3) {
+                    // suppress reporting the applied remote seek back
+                    this.ignoreProgressUntil = Date.now() + 1000;
+                    this.playerApi?.seekTo(event.payload.progress);
+                  }
+                }
+                if (this.playerApi?.getPlayerState() !== event.payload?.state) {
+                  if (event.payload?.state === 2) this.playerApi?.pauseVideo();
+                  if (event.payload?.state === 1) this.playerApi?.playVideo();
+                }
+                // Track the remotely applied state so its echo can be
+                // suppressed without eating a differing user action
+                if (typeof event.payload?.state === 'number') {
+                  this.lastAppliedRemoteState = event.payload.state;
                 }
               }
+              if (permissionLevel >= 1) {
+                if (typeof event.payload?.index === 'number') {
+                  const nowIndex = this.queue?.selectedIndex ?? 0;
+
+                  if (nowIndex !== event.payload.index) {
+                    this.queue?.setIndex(event.payload.index);
+                  }
+                }
+              }
+
+              break;
             }
+            case 'CONNECTION_CLOSED': {
+              this.queue?.off(listener);
+              break;
+            }
+            case 'WELCOME': {
+              // only guests consume WELCOME (pre-activation); ignore here
+              break;
+            }
+            default: {
+              console.warn('Music Together [Host]: Unknown Event', event);
+              break;
+            }
+          }
 
-            break;
+          if (event.after) {
+            const now = event.after.shift();
+            if (now) {
+              now.after = event.after;
+              await listener(now, conn);
+            }
           }
-          case 'CONNECTION_CLOSED': {
-            this.queue?.off(listener);
-            break;
-          }
-          default: {
-            console.warn('Music Together [Host]: Unknown Event', event);
-            break;
-          }
-        }
-
-        if (event.after) {
-          const now = event.after.shift();
-          if (now) {
-            now.after = event.after;
-            await listener(now, conn);
-          }
+        } finally {
+          // `ignoreChange` must not leak past the remote event — reset it
+          // the same way the guest listeners do (host early-returns too)
+          if (typeof resolveIgnore === 'number') clearTimeout(resolveIgnore);
+          resolveIgnore = window.setTimeout(() => {
+            this.ignoreChange = false;
+          }, 16); // wait 1 frame
         }
       };
       this.connection.on(listener);
       this.queue?.on(listener);
+
+      // the host keeps guests in sync with a periodic progress broadcast;
+      // the interval lives and dies with the session
+      if (typeof this.stateInterval === 'number') {
+        clearInterval(this.stateInterval);
+      }
+      this.stateInterval = window.setInterval(() => {
+        if (this.connection?.mode !== 'host') return;
+        const index = this.queue?.selectedIndex ?? 0;
+
+        this.connection.broadcast('SYNC_PROGRESS', {
+          progress: this.playerApi?.getCurrentTime(),
+          state: this.playerApi?.getPlayerState(),
+          index,
+        });
+      }, 1000);
 
       setTimeout(() => {
         this.ignoreChange = false;
@@ -398,7 +530,13 @@ export default createPlugin<
       );
       if (typeof id !== 'string') return false;
 
-      const connection = await this.connection.connect(id).catch(() => false);
+      // The profile must exist before connecting — it is sent as
+      // connection metadata so the host's approval dialog shows a name
+      // instead of a raw peer id (IDENTIFY is buffered until approval)
+      if (!this.me) this.me = getDefaultProfile(this.connection.id);
+      const connection = await this.connection
+        .connect(id, { name: this.me.name })
+        .catch(() => false);
       if (!connection) return false;
       this.connection.onConnections((connection) => {
         if (!connection?.open) {
@@ -526,12 +664,18 @@ export default createPlugin<
           case 'SYNC_PROGRESS': {
             if (typeof event.payload?.progress === 'number') {
               const currentTime = this.playerApi?.getCurrentTime() ?? 0;
-              if (Math.abs(event.payload.progress - currentTime) > 3)
+              if (Math.abs(event.payload.progress - currentTime) > 3) {
+                // suppress reporting the applied remote seek back
+                this.ignoreProgressUntil = Date.now() + 1000;
                 this.playerApi?.seekTo(event.payload.progress);
+              }
             }
             if (this.playerApi?.getPlayerState() !== event.payload?.state) {
               if (event.payload?.state === 2) this.playerApi?.pauseVideo();
               if (event.payload?.state === 1) this.playerApi?.playVideo();
+            }
+            if (typeof event.payload?.state === 'number') {
+              this.lastAppliedRemoteState = event.payload.state;
             }
             if (typeof event.payload?.index === 'number') {
               const nowIndex = this.queue?.selectedIndex ?? 0;
@@ -570,6 +714,11 @@ export default createPlugin<
             this.queue?.off(queueListener);
             break;
           }
+          case 'WELCOME': {
+            // consumed pre-activation in the connection layer; a stray
+            // duplicate post-activation is a no-op
+            break;
+          }
           default: {
             console.warn('Music Together [Guest]: Unknown Event', event);
             break;
@@ -585,7 +734,6 @@ export default createPlugin<
       this.connection.on(listener);
       this.queue?.on(queueListener);
 
-      if (!this.me) this.me = getDefaultProfile(this.connection.id);
       this.queue?.injection();
       this.queue?.setOwner({
         id: this.connection.id,
@@ -599,18 +747,31 @@ export default createPlugin<
           }
         >('tp-yt-paper-progress'),
       );
+      let syncProgressTimeout: number | null = null;
       const rollbackList = progress.map((progress) => {
         const original = progress._update;
         progress._update = (...args) => {
           const now = args[0];
 
-          if (this.permission === 'all' && typeof now === 'number') {
+          if (
+            this.permission === 'all' &&
+            typeof now === 'number' &&
+            Date.now() >= this.ignoreProgressUntil
+          ) {
             const currentTime = this.playerApi?.getCurrentTime() ?? 0;
-            if (Math.abs(now - currentTime) > 3)
-              this.connection?.broadcast('SYNC_PROGRESS', {
-                progress: now,
-                state: this.playerApi?.getPlayerState(),
-              });
+            if (Math.abs(now - currentTime) > 3) {
+              // _update fires per frame while scrubbing the seek bar;
+              // debounce so only the final position is broadcast
+              if (typeof syncProgressTimeout === 'number')
+                clearTimeout(syncProgressTimeout);
+              syncProgressTimeout = window.setTimeout(() => {
+                syncProgressTimeout = null;
+                this.connection?.broadcast('SYNC_PROGRESS', {
+                  progress: now,
+                  state: this.playerApi?.getPlayerState(),
+                });
+              }, 500);
+            }
           }
 
           original.call(progress, ...args);
@@ -621,6 +782,10 @@ export default createPlugin<
         };
       });
       this.rollbackInjector = () => {
+        if (typeof syncProgressTimeout === 'number') {
+          clearTimeout(syncProgressTimeout);
+          syncProgressTimeout = null;
+        }
         rollbackList.forEach((rollback) => rollback());
       };
 
@@ -646,6 +811,13 @@ export default createPlugin<
     },
 
     onStop() {
+      if (typeof this.stateInterval === 'number') {
+        clearInterval(this.stateInterval);
+        this.stateInterval = undefined;
+      }
+      this.lastAppliedRemoteState = undefined;
+      this.ignoreProgressUntil = 0;
+      this.ignoreChange = false;
       if (this.connection?.mode !== 'disconnected') {
         this.connection?.disconnect();
       }
@@ -734,6 +906,10 @@ export default createPlugin<
       this.ipc = ipc;
       this.showPrompt = (title: string, label: string) =>
         ipc.invoke('music-together:prompt', title, label) as Promise<string>;
+      this.showConfirm = (title, label, options) =>
+        ipc.invoke('music-together:confirm', title, label, options) as Promise<
+          string | null
+        >;
       this.api = document.querySelector<AppElement>('ytmusic-app');
 
       /* setup */
@@ -760,17 +936,6 @@ export default createPlugin<
         icon,
         spinner,
       };
-
-      this.stateInterval = window.setInterval(() => {
-        if (this.connection?.mode !== 'host') return;
-        const index = this.queue?.selectedIndex ?? 0;
-
-        this.connection.broadcast('SYNC_PROGRESS', {
-          progress: this.playerApi?.getCurrentTime(),
-          state: this.playerApi?.getPlayerState(),
-          index,
-        });
-      }, 1000);
 
       /* UI */
       const hostPopup = createHostPopup({
