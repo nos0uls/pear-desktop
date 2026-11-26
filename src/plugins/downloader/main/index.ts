@@ -105,9 +105,19 @@ const yt = lazyRetry(async () => {
   const visitorData = instance.session.context.client.visitorData;
 
   if (visitorData) {
-    const cleanUp = (context: Partial<typeof globalThis>) => {
-      delete context.window;
-      delete context.document;
+    // happy-dom spawns async tasks (timers, iframe/page loads) that outlive
+    // the PoToken mint — close() aborts them. Multiple cleanup paths can run
+    // for one failure, so the teardown must be idempotent.
+    let happyWindow: { happyDOM: { close(): Promise<void> } } | undefined;
+    let cleanedUp = false;
+    const cleanUp = () => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      delete (globalThis as Partial<typeof globalThis>).window;
+      delete (globalThis as Partial<typeof globalThis>).document;
+      happyWindow?.happyDOM.close().catch((err: unknown) => {
+        console.warn('[YTMusic] [Downloader] happy-dom cleanup failed:', err);
+      });
     };
 
     try {
@@ -119,6 +129,7 @@ const yt = lazyRetry(async () => {
         console,
         settings: { enableIframePageLoading: true },
       });
+      happyWindow = window;
       const document = window.document;
 
       Object.assign(globalThis, {
@@ -144,13 +155,19 @@ const yt = lazyRetry(async () => {
           visitorData,
           bgChallenge,
         ).finally(() => {
-          cleanUp(globalThis);
+          cleanUp();
         });
       } else {
-        cleanUp(globalThis);
+        cleanUp();
       }
-    } catch {
-      cleanUp(globalThis);
+    } catch (err) {
+      // Without a po_token the download will likely 403 later — log the root
+      // cause now instead of leaving the user with an opaque failure
+      console.warn(
+        '[YTMusic] [Downloader] BotGuard PoToken generation failed:',
+        err,
+      );
+      cleanUp();
     }
   }
 
@@ -206,26 +223,37 @@ const generatePoToken = async (
 };
 
 const isPremium = async () => {
-  // If signed out, it is understood as non-premium
-  const isSignedIn = (await win.webContents.executeJavaScript(
-    '!!yt.config_.LOGGED_IN',
-  )) as boolean;
+  // Every probe here depends on volatile YouTube internals (yt.config_,
+  // iron-iconset-svg ids) — a throw must degrade to non-premium, not kill
+  // the download. Non-premium just means a video+audio source is picked.
+  try {
+    // If signed out, it is understood as non-premium
+    const isSignedIn = (await win.webContents.executeJavaScript(
+      '!!yt.config_.LOGGED_IN',
+    )) as boolean;
 
-  if (!isSignedIn) return false;
+    if (!isSignedIn) return false;
 
-  // If signed in, check if the upgrade button is present
-  const upgradeBtnIconPathData = (await win.webContents.executeJavaScript(
-    'document.querySelector(\'iron-iconset-svg[name="yt-sys-icons"] #\u0079\u006f\u0075\u0074\u0075\u0062\u0065_music_monochrome\')?.firstChild?.getAttribute("d")?.substring(0, 15)',
-  )) as string | null;
+    // If signed in, check if the upgrade button is present
+    const upgradeBtnIconPathData = (await win.webContents.executeJavaScript(
+      'document.querySelector(\'iron-iconset-svg[name="yt-sys-icons"] #\u0079\u006f\u0075\u0074\u0075\u0062\u0065_music_monochrome\')?.firstChild?.getAttribute("d")?.substring(0, 15)',
+    )) as string | null;
 
-  // Fallback to non-premium if the icon is not found
-  if (!upgradeBtnIconPathData) return false;
+    // Fallback to non-premium if the icon is not found
+    if (!upgradeBtnIconPathData) return false;
 
-  const upgradeButton = `ytmusic-guide-entry-renderer:has(> tp-yt-paper-item > yt-icon path[d^="${upgradeBtnIconPathData}"])`;
+    const upgradeButton = `ytmusic-guide-entry-renderer:has(> tp-yt-paper-item > yt-icon path[d^="${upgradeBtnIconPathData}"])`;
 
-  return (await win.webContents.executeJavaScript(
-    `!document.querySelector('${upgradeButton}')`,
-  )) as boolean;
+    return (await win.webContents.executeJavaScript(
+      `!document.querySelector('${upgradeButton}')`,
+    )) as boolean;
+  } catch (err) {
+    console.warn(
+      '[YTMusic] [Downloader] premium detection failed, assuming non-premium:',
+      err,
+    );
+    return false;
+  }
 };
 
 const sendError = (error: Error, source?: string) => {
@@ -536,9 +564,9 @@ async function downloadSongUnsafe(
 
     const iterableStream = Utils.streamToIterable(stream);
 
-    if (!existsSync(dir)) {
-      mkdirSync(dir);
-    }
+    // recursive: custom download folders can be nested paths, and the
+    // existsSync+mkdir pair would race concurrent playlist downloads anyway
+    mkdirSync(dir, { recursive: true });
 
     let fileBuffer = await iterableStreamToProcessedUint8Array(
       iterableStream,
@@ -631,7 +659,12 @@ async function iterableStreamToProcessedUint8Array(
       }
 
       sendFeedback(t('plugins.downloader.backend.feedback.preparing-file'));
-      ffmpegInstance.FS('writeFile', safeVideoName, Buffer.concat(chunks));
+      // Buffer.concat copies — after it, the individual chunks are dead
+      // weight held by this closure for the whole transcode. Truncate the
+      // array so GC can reclaim them while ffmpeg is still running.
+      const inputBuffer = Buffer.concat(chunks);
+      chunks.length = 0;
+      ffmpegInstance.FS('writeFile', safeVideoName, inputBuffer);
 
       sendFeedback(t('plugins.downloader.backend.feedback.converting'));
 
@@ -736,8 +769,11 @@ export async function downloadPlaylist(givenUrl?: string | URL) {
     givenUrl = new URL(win.webContents.getURL());
   }
 
+  // playingUrl is empty until the first track starts and new URL() throws on
+  // invalid input — parse defensively instead of crashing the whole flow
+  const playingUrlParsed = playingUrl ? URL.parse(playingUrl) : null;
   const playlistId =
-    getPlaylistID(givenUrl) || getPlaylistID(new URL(playingUrl));
+    getPlaylistID(givenUrl) || getPlaylistID(playingUrlParsed ?? undefined);
 
   if (!playlistId) {
     sendError(
@@ -797,7 +833,17 @@ export async function downloadPlaylist(givenUrl?: string | URL) {
     'NO_TITLE';
   const isAlbum = !normalPlaylistTitle;
 
-  while (playlist.has_continuation) {
+  // playlistMaxItems caps huge playlists; undefined means no limit. Stop
+  // fetching continuations early — each one is a network round-trip.
+  const maxItems =
+    config.playlistMaxItems && config.playlistMaxItems > 0
+      ? Math.floor(config.playlistMaxItems)
+      : undefined;
+
+  while (
+    playlist.has_continuation &&
+    (maxItems === undefined || items.length < maxItems)
+  ) {
     playlist = await playlist.getContinuation();
 
     const filteredItems = playlist.items.filter(
@@ -806,6 +852,10 @@ export async function downloadPlaylist(givenUrl?: string | URL) {
     );
 
     items.push(...filteredItems);
+  }
+
+  if (maxItems !== undefined && items.length > maxItems) {
+    items.length = maxItems;
   }
 
   if (items.length === 1) {

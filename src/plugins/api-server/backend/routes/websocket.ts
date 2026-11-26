@@ -86,14 +86,15 @@ export const register = (
     shuffle,
   });
 
-  electronApp.once('before-quit', () => {
+  const beforeQuitHandler = () => {
     send(DataTypes.PlayerStateChanged, {
       isPlaying: false,
       position: lastSongInfo?.elapsedSeconds ?? 0,
     });
-  });
+  };
+  electronApp.once('before-quit', beforeQuitHandler);
 
-  registerCallback((songInfo, event) => {
+  const unregisterSongInfo = registerCallback((songInfo, event) => {
     if (event === SongInfoEvent.VideoSrcChanged) {
       send(DataTypes.VideoChanged, { song: songInfo, position: 0 });
     }
@@ -212,4 +213,12 @@ export const register = (
       },
     })) as (ctx: Context, next: Next) => Promise<Response>,
   );
+
+  // The song-info callback and before-quit listener are process-global —
+  // without explicit cleanup they accumulate on every hot enable/disable
+  // cycle (this plugin has restartNeeded: false)
+  return () => {
+    unregisterSongInfo();
+    electronApp.off('before-quit', beforeQuitHandler);
+  };
 };

@@ -39,7 +39,7 @@ export const backend = createBackend<BackendType, APIServerConfig>({
     const config = await ctx.getConfig();
 
     this.init(ctx);
-    registerCallback((songInfo) => {
+    this.unregisterSongInfo = registerCallback((songInfo) => {
       this.songInfo = songInfo;
     });
 
@@ -66,6 +66,10 @@ export const backend = createBackend<BackendType, APIServerConfig>({
     this.oldConfig = config;
   },
   stop() {
+    this.unregisterSongInfo?.();
+    this.unregisterSongInfo = undefined;
+    this.cleanupWebsocket?.();
+    this.cleanupWebsocket = undefined;
     this.end();
   },
   onConfigChange(config) {
@@ -172,7 +176,11 @@ export const backend = createBackend<BackendType, APIServerConfig>({
       () => this.volumeState,
     );
     registerAuth(this.app, backendCtx);
-    registerWebsocket(this.app, backendCtx, upgradeWebSocket);
+    this.cleanupWebsocket = registerWebsocket(
+      this.app,
+      backendCtx,
+      upgradeWebSocket,
+    );
 
     // swagger
     this.app.openAPIRegistry.registerComponent(

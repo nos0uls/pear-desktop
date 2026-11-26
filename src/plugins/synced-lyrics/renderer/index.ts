@@ -23,6 +23,7 @@ export const renderer = createRenderer<
     videoDataChange: () => Promise<void>;
     updateTimestampInterval?: NodeJS.Timeout | string | number;
     songInfoListener?: (event: unknown, info: SongInfo) => void;
+    waitAbortController?: AbortController;
   },
   SyncedLyricsPluginConfig
 >({
@@ -64,12 +65,28 @@ export const renderer = createRenderer<
     this.observer ??= new MutationObserver(this.observerCallback);
     this.observer.disconnect();
 
+    // Cancel the previous wait: overlapping videoDataChange calls would
+    // otherwise stack polling promises that never resolve when the lyrics
+    // tab is absent — one lingering 1s timer per track change
+    this.waitAbortController?.abort();
+    const abortController = new AbortController();
+    this.waitAbortController = abortController;
+
     // Force the lyrics tab to be enabled at all times.
-    const header = await waitForElement<HTMLElement>(selectors.head);
-    {
-      header.removeAttribute('disabled');
-      tabStates[header.ariaSelected ?? 'false']();
+    const header = await waitForElement<HTMLElement>(selectors.head, {
+      signal: abortController.signal,
+    });
+    if (!header) {
+      // Aborted by a newer videoDataChange (or stop) — that call owns the
+      // observer now
+      return;
     }
+    if (this.waitAbortController !== abortController) {
+      return;
+    }
+
+    header.removeAttribute('disabled');
+    tabStates[header.ariaSelected ?? 'false']();
 
     this.observer.observe(header, { attributes: true });
     header.removeAttribute('disabled');
@@ -92,6 +109,8 @@ export const renderer = createRenderer<
       clearInterval(this.updateTimestampInterval as NodeJS.Timeout);
       this.updateTimestampInterval = undefined;
     }
+    this.waitAbortController?.abort();
+    this.waitAbortController = undefined;
     this.observer?.disconnect();
     _ytAPI?.removeEventListener('videodatachange', this.videoDataChange);
     setYtAPI(null);

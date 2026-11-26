@@ -9,10 +9,11 @@ import {
 import type { InAppMenuConfig } from './constants';
 import type { BackendContext } from '@/types/contexts';
 
-export const onMainLoad = ({
-  window: win,
-  ipc: { handle, send },
-}: BackendContext<InAppMenuConfig>) => {
+export const onMainLoad = (ctx: BackendContext<InAppMenuConfig>) => {
+  const { handle, send } = ctx.ipc;
+  // ctx.window is a live getter retargeted on window recreation — destructuring
+  // it once would capture a stale window that gets destroyed on recreate
+  const win = ctx.window;
   win.on('close', () => {
     send('close-all-in-app-menu-panel');
   });
@@ -68,12 +69,12 @@ export const onMainLoad = ({
     );
   });
 
-  handle('window-is-maximized', () => win.isMaximized());
+  handle('window-is-maximized', () => ctx.window?.isMaximized());
 
-  handle('window-close', () => win.close());
-  handle('window-minimize', () => win.minimize());
-  handle('window-maximize', () => win.maximize());
+  handle('window-close', () => ctx.window?.close());
+  handle('window-minimize', () => ctx.window?.minimize());
+  handle('window-maximize', () => ctx.window?.maximize());
   win.on('maximize', () => send('window-maximize'));
-  handle('window-unmaximize', () => win.unmaximize());
+  handle('window-unmaximize', () => ctx.window?.unmaximize());
   win.on('unmaximize', () => send('window-unmaximize'));
 };

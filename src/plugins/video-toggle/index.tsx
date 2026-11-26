@@ -227,11 +227,20 @@ export default createPlugin({
           );
 
           // TODO: audio-only still decodes video — needs YTM stream-level intervention
-          document.querySelector<HTMLElement>(
+          // These hosts are YouTube-internal; a layout change must degrade
+          // the toggle instead of throwing inside the src-changed listener
+          const songVideo = document.querySelector<HTMLElement>(
             '#song-video.ytmusic-player',
-          )!.style.display = showVideo ? 'block' : 'none';
-          document.querySelector<HTMLElement>('#song-image')!.style.display =
-            showVideo ? 'none' : 'block';
+          );
+          const songImage = document.querySelector<HTMLElement>('#song-image');
+          if (!songVideo || !songImage) {
+            console.warn(
+              '[YTMusic] [video-toggle] song-video/song-image hosts not found, toggle skipped',
+            );
+            return;
+          }
+          songVideo.style.display = showVideo ? 'block' : 'none';
+          songImage.style.display = showVideo ? 'none' : 'block';
 
           if (showVideo && video && !video.style.top) {
             video.style.top = `${

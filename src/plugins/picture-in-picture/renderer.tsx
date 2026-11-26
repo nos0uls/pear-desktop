@@ -8,6 +8,7 @@ import {
   isPlayerMenu,
 } from '@/plugins/utils/renderer/check';
 import { getSongMenu } from '@/providers/dom-elements';
+import { waitForElement } from '@/utils/wait-for-element';
 
 import { PictureInPictureButton } from './templates/picture-in-picture-button';
 
@@ -220,7 +221,21 @@ export const onPlayerApiReady = async (
     menu?.prepend(pipButtonContainer);
   });
 
-  observer.observe(document.querySelector('ytmusic-popup-container')!, {
+  // ytmusic-popup-container is a YouTube-internal host that may appear late
+  // or be renamed — crashing here would take down the whole plugin init.
+  // Fall back to document.body: the observer callback is cheap and returns
+  // early unless a player menu actually mutated.
+  const popupContainer =
+    document.querySelector('ytmusic-popup-container') ??
+    (await waitForElement('ytmusic-popup-container', { maxRetry: 50 }));
+
+  if (!popupContainer) {
+    console.warn(
+      '[YTMusic] [picture-in-picture] ytmusic-popup-container not found, observing document.body as fallback',
+    );
+  }
+
+  observer.observe(popupContainer ?? document.body, {
     childList: true,
     subtree: true,
   });

@@ -40,22 +40,33 @@ export default createRenderer<
     config: CaptionsSelectorConfig | null;
     videoChangeListener: () => void;
     dispose?: () => void;
+    generation: number;
   },
   CaptionsSelectorConfig
 >({
   captionTrackList: null,
   api: null,
   config: null,
+  generation: 0,
   videoChangeListener() {
+    // Generation counter: a timeout scheduled before stop() must not fire
+    // into the stopped plugin — it would re-enable captions on a stale api
+    const generation = this.generation;
+    const isAlive = () =>
+      this.generation === generation && this.api && this.config;
+
     if (this.config?.disableCaptions) {
-      setTimeout(() => this.api!.unloadModule('captions'), 100);
+      setTimeout(() => {
+        if (isAlive()) this.api!.unloadModule('captions');
+      }, 100);
       setHidden(true);
       return;
     }
 
-    this.api!.loadModule('captions');
+    this.api?.loadModule('captions');
 
     setTimeout(() => {
+      if (!isAlive()) return;
       this.captionTrackList =
         this.api!.getOption('captions', 'tracklist') ?? [];
 
@@ -72,6 +83,9 @@ export default createRenderer<
     this.config = await getConfig();
   },
   stop() {
+    // Invalidate pending videoChangeListener timeouts before unloading —
+    // they check the generation before touching the api
+    this.generation++;
     this.api?.unloadModule('captions');
     document
       .querySelector('video')
@@ -83,6 +97,16 @@ export default createRenderer<
   },
   onPlayerApiReady(playerApi, { ipc, setConfig }) {
     this.api = playerApi;
+
+    const controlsHost = document.querySelector('.right-controls-buttons');
+    if (!controlsHost) {
+      // YouTube layout changed — degrade to a no-op instead of throwing out
+      // of the plugin lifecycle
+      console.warn(
+        '[YTMusic] [captions-selector] .right-controls-buttons not found, button not injected',
+      );
+      return;
+    }
 
     this.dispose = render(
       () => (
@@ -155,7 +179,7 @@ export default createRenderer<
           />
         </Show>
       ),
-      document.querySelector('.right-controls-buttons')!,
+      controlsHost,
     );
 
     this.captionTrackList =

@@ -19,6 +19,7 @@ export default createPlugin<
     config: CaptionsSelectorConfig | null;
     videoChangeListener: () => void;
     dispose?: () => void;
+    generation: number;
   },
   CaptionsSelectorConfig
 >({
