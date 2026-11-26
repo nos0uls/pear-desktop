@@ -18,7 +18,7 @@ import {
 // @ts-expect-error dummy
 globalThis.customElements = { define() {} };
 
-new MutationObserver((mutations, observer) => {
+const adapterWatcher = new MutationObserver((mutations, observer) => {
   for (const mutation of mutations) {
     for (const node of mutation.addedNodes) {
       const elem = node as HTMLElement;
@@ -36,7 +36,19 @@ new MutationObserver((mutations, observer) => {
       return;
     }
   }
-}).observe(document, { subtree: true, childList: true });
+});
+adapterWatcher.observe(document, { subtree: true, childList: true });
+
+// The es5-adapter script can only appear during initial document parsing —
+// past load the whole-document observer would fire on every DOM mutation
+// for the rest of the session without any possible match
+if (document.readyState === 'complete') {
+  adapterWatcher.disconnect();
+} else {
+  window.addEventListener('load', () => adapterWatcher.disconnect(), {
+    once: true,
+  });
+}
 
 const preloadLanguage = config.get('options.language') ?? 'en';
 loadI18n(preloadLanguage).then(async () => {

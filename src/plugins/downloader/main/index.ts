@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { Mutex } from 'async-mutex';
@@ -568,8 +568,9 @@ async function downloadSongUnsafe(
     // existsSync+mkdir pair would race concurrent playlist downloads anyway
     mkdirSync(dir, { recursive: true });
 
-    let fileBuffer = await iterableStreamToProcessedUint8Array(
+    const written = await streamDownloadTranscodeToFile(
       iterableStream,
+      filePath,
       targetFileExtension,
       metadata,
       presetSetting?.ffmpegArgs ?? [],
@@ -578,16 +579,8 @@ async function downloadSongUnsafe(
       increasePlaylistProgress,
     );
 
-    if (fileBuffer && targetFileExtension === 'mp3') {
-      fileBuffer = await writeID3(
-        Buffer.from(fileBuffer),
-        metadata,
-        sendFeedback,
-      );
-    }
-
-    if (fileBuffer) {
-      writeFileSync(filePath, fileBuffer);
+    if (written && targetFileExtension === 'mp3') {
+      await writeID3(filePath, metadata, sendFeedback);
     }
 
     sendFeedback(null, -1);
@@ -601,50 +594,116 @@ async function downloadSongUnsafe(
   }
 }
 
-async function downloadChunks(
+// Emscripten FS operations beyond the typed writeFile/readFile subset.
+// The runtime proxy forwards any method to Core.FS — open/write/read/close
+// enable incremental streaming so neither the input nor the output is ever
+// held as a second full-size copy outside MEMFS.
+type FFmpegFS = (
+  method: string,
+  ...args: unknown[]
+  // oxlint-disable-next-line no-explicit-any
+) => any;
+
+type FFmpegStream = unknown;
+
+async function streamChunksToMemfs(
+  fs: FFmpegFS,
+  path: string,
   stream: AsyncGenerator<Uint8Array, void>,
   contentLength: number,
   sendFeedback: (str: string, value?: number) => void,
-  increasePlaylistProgress: (value: number) => void = () => {},
+  increasePlaylistProgress: (value: number) => void,
 ) {
-  const chunks = [];
+  const memfsStream = fs('open', path, 'w') as FFmpegStream;
   let downloaded = 0;
-  for await (const chunk of stream) {
-    downloaded += chunk.length;
-    chunks.push(chunk);
-    // contentLength can be 0/unknown — clamp the ratio into [0, 1]
-    const ratio =
-      contentLength > 0 ? Math.min(1, downloaded / contentLength) : 0;
-    const progress = Math.floor(ratio * 100);
-    sendFeedback(
-      t('plugins.downloader.backend.feedback.download-progress', {
-        percent: progress,
-      }),
-      ratio,
-    );
-    // 15% for download, 85% for conversion
-    // This is a very rough estimate, trying to make the progress bar look nice
-    increasePlaylistProgress(ratio * 0.15);
+  try {
+    for await (const chunk of stream) {
+      downloaded += chunk.length;
+      // fs.write appends at the stream's current position; the chunk copy
+      // into wasm memory is transient — no cumulative chunks array
+      fs('write', memfsStream, chunk, 0, chunk.length);
+      // contentLength can be 0/unknown — clamp the ratio into [0, 1]
+      const ratio =
+        contentLength > 0 ? Math.min(1, downloaded / contentLength) : 0;
+      const progress = Math.floor(ratio * 100);
+      sendFeedback(
+        t('plugins.downloader.backend.feedback.download-progress', {
+          percent: progress,
+        }),
+        ratio,
+      );
+      // 15% for download, 85% for conversion
+      // This is a very rough estimate, trying to make the progress bar look nice
+      increasePlaylistProgress(ratio * 0.15);
+    }
+  } finally {
+    try {
+      fs('close', memfsStream);
+    } catch {
+      // Best-effort close
+    }
   }
-  return chunks;
 }
 
-async function iterableStreamToProcessedUint8Array(
+const MEMFS_READ_SLICE = 4 * 1024 * 1024;
+
+function streamMemfsFileToDisk(
+  fs: FFmpegFS,
+  memfsPath: string,
+  diskPath: string,
+) {
+  const memfsStream = fs('open', memfsPath, 'r') as FFmpegStream;
+  const fd = openSync(diskPath, 'w');
+  const slice = new Uint8Array(MEMFS_READ_SLICE);
+  try {
+    for (;;) {
+      const bytesRead = fs(
+        'read',
+        memfsStream,
+        slice,
+        0,
+        slice.length,
+      ) as number;
+      if (!bytesRead || bytesRead <= 0) break;
+      writeSync(fd, slice.subarray(0, bytesRead));
+    }
+  } finally {
+    try {
+      fs('close', memfsStream);
+    } catch {
+      // Best-effort close
+    }
+    closeSync(fd);
+  }
+}
+
+async function streamDownloadTranscodeToFile(
   stream: AsyncGenerator<Uint8Array, void>,
+  filePath: string,
   extension: string,
   metadata: CustomSongInfo,
   presetFfmpegArgs: string[],
   contentLength: number,
   sendFeedback: (str: string, value?: number) => void,
   increasePlaylistProgress: (value: number) => void = () => {},
-): Promise<Uint8Array | null> {
+): Promise<boolean> {
   sendFeedback(t('plugins.downloader.backend.feedback.loading'), 2); // Indefinite progress bar while downloading
 
   const safeVideoName = randomBytes(32).toString('hex');
 
-  // The network download runs outside ffmpegMutex — only the transcode
-  // below is serialized, so concurrent downloads don't block each other.
-  const chunks = await downloadChunks(
+  // ffmpeg must be loaded before the download starts because the input is
+  // streamed straight into MEMFS as chunks arrive — it never accumulates
+  // in a JS chunks array nor gets copied again by Buffer.concat
+  const ffmpegInstance = await ffmpeg.get();
+  if (!ffmpegInstance.isLoaded()) {
+    await ffmpegInstance.load();
+  }
+  const fs = ffmpegInstance.FS as FFmpegFS;
+
+  sendFeedback(t('plugins.downloader.backend.feedback.preparing-file'));
+  await streamChunksToMemfs(
+    fs,
+    safeVideoName,
     stream,
     contentLength,
     sendFeedback,
@@ -653,19 +712,6 @@ async function iterableStreamToProcessedUint8Array(
 
   return await ffmpegMutex.runExclusive(async () => {
     try {
-      const ffmpegInstance = await ffmpeg.get();
-      if (!ffmpegInstance.isLoaded()) {
-        await ffmpegInstance.load();
-      }
-
-      sendFeedback(t('plugins.downloader.backend.feedback.preparing-file'));
-      // Buffer.concat copies — after it, the individual chunks are dead
-      // weight held by this closure for the whole transcode. Truncate the
-      // array so GC can reclaim them while ffmpeg is still running.
-      const inputBuffer = Buffer.concat(chunks);
-      chunks.length = 0;
-      ffmpegInstance.FS('writeFile', safeVideoName, inputBuffer);
-
       sendFeedback(t('plugins.downloader.backend.feedback.converting'));
 
       ffmpegInstance.setProgress(({ ratio }) => {
@@ -693,7 +739,7 @@ async function iterableStreamToProcessedUint8Array(
         );
       } finally {
         try {
-          ffmpegInstance.FS('unlink', safeVideoName);
+          fs('unlink', safeVideoName);
         } catch {
           // Best-effort MEMFS cleanup — must not mask the real error
         }
@@ -702,10 +748,13 @@ async function iterableStreamToProcessedUint8Array(
       sendFeedback(t('plugins.downloader.backend.feedback.saving'));
 
       try {
-        return ffmpegInstance.FS('readFile', safeVideoNameWithExtension);
+        // The output is read out of MEMFS in slices straight to disk —
+        // readFile() would duplicate the whole file in a single Uint8Array
+        streamMemfsFileToDisk(fs, safeVideoNameWithExtension, filePath);
+        return true;
       } finally {
         try {
-          ffmpegInstance.FS('unlink', safeVideoNameWithExtension);
+          fs('unlink', safeVideoNameWithExtension);
         } catch {
           // Best-effort MEMFS cleanup
         }
@@ -713,7 +762,7 @@ async function iterableStreamToProcessedUint8Array(
     } catch (error: unknown) {
       sendError(error as Error, safeVideoName);
     }
-    return null;
+    return false;
   });
 }
 
@@ -723,7 +772,7 @@ const getCoverBuffer = async (url: string) => {
 };
 
 async function writeID3(
-  buffer: Buffer,
+  filePath: string,
   metadata: CustomSongInfo,
   sendFeedback: (str: string, value?: number) => void,
 ) {
@@ -755,10 +804,12 @@ async function writeID3(
       tags.trackNumber = metadata.trackId;
     }
 
-    return NodeID3.write(tags, buffer);
+    const result = NodeID3.write(tags, filePath);
+    if (result !== true) {
+      sendError(result as Error, `${metadata.artist} - ${metadata.title}`);
+    }
   } catch (error: unknown) {
     sendError(error as Error, `${metadata.artist} - ${metadata.title}`);
-    return null;
   }
 }
 

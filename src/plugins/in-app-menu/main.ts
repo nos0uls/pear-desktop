@@ -1,10 +1,4 @@
-import {
-  BrowserWindow,
-  Menu,
-  type MenuItem,
-  ipcMain,
-  type WebContents,
-} from 'electron';
+import { BrowserWindow, Menu, type MenuItem, type WebContents } from 'electron';
 
 import type { InAppMenuConfig } from './constants';
 import type { BackendContext } from '@/types/contexts';
@@ -47,7 +41,9 @@ export const onMainLoad = (ctx: BackendContext<InAppMenuConfig>) => {
     return target;
   };
 
-  ipcMain.handle('peard:menu-event', (event, commandId: number) => {
+  // Scoped through ctx.ipc so the handler is removed on plugin unload;
+  // with a single main window, ctx.window replaces event.sender
+  handle('peard:menu-event', (commandId: number) => {
     const target = getMenuItemById(commandId);
     if (target)
       (
@@ -56,7 +52,7 @@ export const onMainLoad = (ctx: BackendContext<InAppMenuConfig>) => {
           args1: BrowserWindow | null,
           args3: WebContents,
         ) => void
-      )(undefined, BrowserWindow.fromWebContents(event.sender), event.sender);
+      )(undefined, ctx.window, ctx.window.webContents);
   });
 
   handle('get-menu-by-id', (commandId: number) => {

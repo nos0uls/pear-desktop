@@ -507,15 +507,23 @@ export default createPlugin<
       if (typeof this.stateInterval === 'number') {
         clearInterval(this.stateInterval);
       }
+      let lastBroadcast = '';
       this.stateInterval = window.setInterval(() => {
         if (this.connection?.mode !== 'host') return;
         const index = this.queue?.selectedIndex ?? 0;
 
-        this.connection.broadcast('SYNC_PROGRESS', {
+        const payload = {
           progress: this.playerApi?.getCurrentTime(),
           state: this.playerApi?.getPlayerState(),
           index,
-        });
+        };
+        // While paused nothing changes — rebroadcasting an identical
+        // snapshot every second is pure churn
+        const snapshot = JSON.stringify(payload);
+        if (snapshot === lastBroadcast) return;
+        lastBroadcast = snapshot;
+
+        this.connection.broadcast('SYNC_PROGRESS', payload);
       }, 1000);
 
       setTimeout(() => {
