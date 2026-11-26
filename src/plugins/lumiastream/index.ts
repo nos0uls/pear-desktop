@@ -33,7 +33,7 @@ export default createPlugin({
   backend({ ipc }) {
     const secToMilisec = (t?: number) =>
       t ? Math.round(Number(t) * 1e3) : undefined;
-    const previousStatePaused = null;
+    let previousStatePaused: boolean | null = null;
 
     const data: LumiaData = {
       origin:
@@ -80,6 +80,7 @@ export default createPlugin({
       } else if (previousStatePaused !== songInfo.isPaused) {
         data.eventType = 'playPause';
       }
+      previousStatePaused = songInfo.isPaused ?? null;
 
       data.duration = secToMilisec(songInfo.songDuration);
       data.progress = secToMilisec(songInfo.elapsedSeconds);

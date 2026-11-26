@@ -17,6 +17,8 @@ import {
 } from '@/providers/song-info';
 import { LoggerPrefix } from '@/utils';
 
+import packageJson from '../../../package.json';
+
 import type { RepeatMode, VolumeState } from '@/types/datahost-get-state';
 import type { QueueResponse } from '@/types/music-player-desktop-internal';
 
@@ -63,7 +65,9 @@ class YTPlayer extends MprisPlayer {
 
 function setupMPRIS() {
   const instance = new YTPlayer({
-    name: '\u0059\u006f\u0075\u0074\u0075\u0062\u0065\u004d\u0075\u0073\u0069\u0063',
+    // Becomes the suffix of org.mpris.MediaPlayer2.* — D-Bus name elements
+    // can't contain spaces
+    name: APPLICATION_NAME.replace(/\s+/g, ''),
     identity: APPLICATION_NAME,
     supportedMimeTypes: ['audio/mpeg'],
     supportedInterfaces: ['player'],
@@ -73,8 +77,8 @@ function setupMPRIS() {
   instance.canQuit = false;
   instance.canUsePlayerControls = true;
   instance.supportedUriSchemes = ['http', 'https'];
-  instance.desktopEntry =
-    '\u0079\u006f\u0075\u0074\u0075\u0062\u0065\u002d\u006d\u0075\u0073\u0069\u0063';
+  // Basename of the installed .desktop file (see `desktopName` in package.json)
+  instance.desktopEntry = packageJson.desktopName;
   return instance;
 }
 
@@ -204,7 +208,7 @@ export function registerMPRIS(win: BrowserWindow) {
             it?.playlistPanelVideoWrapperRenderer?.primaryRenderer
               ?.playlistPanelVideoRenderer?.selected,
         ) ?? 0;
-      player.canGoPrevious = currentPosition !== 0;
+      player.canGoPrevious = currentPosition > 0;
 
       let hasNext: boolean;
       if (queue.autoPlaying) {
@@ -213,7 +217,9 @@ export function registerMPRIS(win: BrowserWindow) {
         hasNext = true;
       } else {
         // Example: currentPosition = 0, queue.items.length = 29 -> hasNext = true
-        hasNext = !!(currentPosition - (queue?.items?.length ?? 0 - 1));
+        hasNext =
+          currentPosition >= 0 &&
+          currentPosition < (queue?.items?.length ?? 0) - 1;
       }
 
       player.canGoNext = hasNext;
@@ -292,6 +298,24 @@ export function registerMPRIS(win: BrowserWindow) {
       }
     });
     player.on('open', (args: { uri: string }) => {
+      // OpenUri is callable by any D-Bus client — only navigate to YouTube
+      // (Music) hosts; www.youtube.com links are redirected to
+      // music.youtube.com by the app's navigation handler
+      let hostname: string;
+      try {
+        hostname = new URL(args.uri).hostname;
+      } catch {
+        console.warn(
+          LoggerPrefix,
+          `MPRIS OpenUri rejected (invalid URI): ${args.uri}`,
+        );
+        return;
+      }
+      if (hostname !== 'music.youtube.com' && hostname !== 'www.youtube.com') {
+        console.warn(LoggerPrefix, `MPRIS OpenUri rejected: ${args.uri}`);
+        return;
+      }
+
       win.loadURL(args.uri).then(() => {
         requestQueueInformation();
       });

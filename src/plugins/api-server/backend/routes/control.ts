@@ -1,5 +1,5 @@
 import { createRoute, z } from '@hono/zod-openapi';
-import { ipcMain } from 'electron';
+import { ipcMain, type IpcMainEvent } from 'electron';
 
 import { getSongControls } from '@/providers/song-controls';
 import {
@@ -31,6 +31,23 @@ import type { SongInfo } from '@/providers/song-info';
 import type { BackendContext } from '@/types/contexts';
 import type { QueueResponse } from '@/types/music-player-desktop-internal';
 import type { Context } from 'hono';
+
+const IPC_RESPONSE_TIMEOUT_MS = 5_000;
+
+// Resolves with the renderer's first answer on `channel`, or `undefined`
+// when the renderer never responds (window reloaded, stuck listener, ...)
+const onceIpcResponse = <T>(channel: string) =>
+  new Promise<T | undefined>((resolve) => {
+    const listener = (_: IpcMainEvent, value: T) => {
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => {
+      ipcMain.removeListener(channel, listener);
+      resolve(undefined);
+    }, IPC_RESPONSE_TIMEOUT_MS);
+    ipcMain.once(channel, listener);
+  });
 
 const routes = {
   previous: createRoute({
@@ -648,21 +665,16 @@ export const register = (
   });
 
   app.openapi(routes.getShuffleState, async (ctx) => {
-    const stateResponsePromise = new Promise<boolean>((resolve) => {
-      ipcMain.once(
-        'peard:get-shuffle-response',
-        (_, isShuffled: boolean | undefined) => {
-          return resolve(!!isShuffled);
-        },
-      );
+    const stateResponsePromise = onceIpcResponse<boolean>(
+      'peard:get-shuffle-response',
+    );
 
-      controller.requestShuffleInformation();
-    });
+    controller.requestShuffleInformation();
 
     const isShuffled = await stateResponsePromise;
 
     ctx.status(200);
-    return ctx.json({ state: isShuffled });
+    return ctx.json({ state: isShuffled ?? false });
   });
 
   app.openapi(routes.shuffle, (ctx) => {
@@ -711,21 +723,16 @@ export const register = (
   });
 
   app.openapi(routes.getFullscreenState, async (ctx) => {
-    const stateResponsePromise = new Promise<boolean>((resolve) => {
-      ipcMain.once(
-        'peard:set-fullscreen',
-        (_, isFullscreen: boolean | undefined) => {
-          return resolve(!!isFullscreen);
-        },
-      );
+    const stateResponsePromise = onceIpcResponse<boolean>(
+      'peard:set-fullscreen',
+    );
 
-      controller.requestFullscreenInformation();
-    });
+    controller.requestFullscreenInformation();
 
     const fullscreen = await stateResponsePromise;
 
     ctx.status(200);
-    return ctx.json({ state: fullscreen });
+    return ctx.json({ state: fullscreen ?? false });
   });
 
   const songInfo = async (ctx: Context) => {
@@ -747,13 +754,11 @@ export const register = (
 
   // Queue
   const queueInfo = async (ctx: Context) => {
-    const queueResponsePromise = new Promise<QueueResponse>((resolve) => {
-      ipcMain.once('peard:get-queue-response', (_, queue: QueueResponse) => {
-        return resolve(queue);
-      });
+    const queueResponsePromise = onceIpcResponse<QueueResponse>(
+      'peard:get-queue-response',
+    );
 
-      controller.requestQueueInformation();
-    });
+    controller.requestQueueInformation();
 
     const info = await queueResponsePromise;
 
@@ -769,13 +774,11 @@ export const register = (
   app.openapi(routes.queueInfo, queueInfo);
 
   app.openapi(routes.nextSongInfo, async (ctx) => {
-    const queueResponsePromise = new Promise<QueueResponse>((resolve) => {
-      ipcMain.once('peard:get-queue-response', (_, queue: QueueResponse) => {
-        return resolve(queue);
-      });
+    const queueResponsePromise = onceIpcResponse<QueueResponse>(
+      'peard:get-queue-response',
+    );
 
-      controller.requestQueueInformation();
-    });
+    controller.requestQueueInformation();
 
     const queue = await queueResponsePromise;
 

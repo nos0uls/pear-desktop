@@ -3,13 +3,20 @@ import path from 'node:path';
 
 import { ElectronBlocker } from '@ghostery/adblocker-electron';
 import { app, net } from 'electron';
-import * as z from 'zod';
 
 let blocker: ElectronBlocker | undefined;
 
-const TbSourcesSchema = z.object({
-  tb: z.array(z.string()),
-});
+const FETCH_TIMEOUT_MS = 15_000;
+
+// The previous source (organization/tb-list) was a placeholder URL that always
+// 404'd, crashing the loader before it could even reach the try/catch below
+const defaultBlockLists = [
+  'https://easylist.to/easylist/easylist.txt',
+  'https://easylist.to/easylist/easyprivacy.txt',
+];
+
+const fetchWithTimeout = (url: string) =>
+  net.fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
 
 export const loadTrackerBlockerEngine = async (
   session?: Electron.Session,
@@ -30,26 +37,17 @@ export const loadTrackerBlockerEngine = async (
           write: promises.writeFile,
         }
       : undefined;
-  const tbSources = TbSourcesSchema.safeParse(
-    await (
-      await net.fetch(
-        'https://raw.githubusercontent.com/organization/tb-list/refs/heads/main/tb.json',
-      )
-    ).json(),
-  );
   const lists = [
     ...((disableDefaultLists && !Array.isArray(disableDefaultLists)) ||
     (Array.isArray(disableDefaultLists) && disableDefaultLists.length > 0)
       ? []
-      : tbSources.success
-        ? tbSources.data.tb
-        : []),
+      : defaultBlockLists),
     ...additionalBlockLists,
   ];
 
   try {
     blocker = await ElectronBlocker.fromLists(
-      (url: string) => net.fetch(url),
+      fetchWithTimeout,
       lists,
       {
         enableCompression: true,
@@ -64,7 +62,12 @@ export const loadTrackerBlockerEngine = async (
       blocker.enableBlockingInSession(session);
     }
   } catch (error) {
-    console.error('Error loading blocker engine', error);
+    blocker = undefined;
+    console.error(
+      'Error loading blocker engine — consider switching to the ' +
+        '"In player" blocker instead',
+      error,
+    );
   }
 };
 

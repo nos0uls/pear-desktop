@@ -76,11 +76,14 @@ export default createPlugin({
       this.mainWindow = window;
 
       if (config.blocker === blockers.WithBlocklists) {
-        await loadTrackerBlockerEngine(
+        // Fetching the blocklists must not block the page load
+        loadTrackerBlockerEngine(
           window.webContents.session,
           config.cache,
           config.additionalBlockLists,
           config.disableDefaultLists,
+        ).catch((error: unknown) =>
+          console.error('do-not-track: failed to load blocker engine', error),
         );
       }
     },
@@ -90,18 +93,25 @@ export default createPlugin({
       }
     },
     async onConfigChange(newConfig) {
-      if (this.mainWindow) {
-        if (
-          newConfig.blocker === blockers.WithBlocklists &&
-          !isBlockerEnabled(this.mainWindow.webContents.session)
-        ) {
-          await loadTrackerBlockerEngine(
-            this.mainWindow.webContents.session,
-            newConfig.cache,
-            newConfig.additionalBlockLists,
-            newConfig.disableDefaultLists,
-          );
-        }
+      if (!this.mainWindow) return;
+      const session = this.mainWindow.webContents.session;
+
+      if (
+        newConfig.blocker === blockers.WithBlocklists &&
+        !isBlockerEnabled(session)
+      ) {
+        await loadTrackerBlockerEngine(
+          session,
+          newConfig.cache,
+          newConfig.additionalBlockLists,
+          newConfig.disableDefaultLists,
+        );
+      } else if (
+        newConfig.blocker !== blockers.WithBlocklists &&
+        isBlockerEnabled(session)
+      ) {
+        // Switched to InPlayer (or disabled) — release the Cliqz engine
+        unloadTrackerBlockerEngine(session);
       }
     },
   },
@@ -133,6 +143,10 @@ export default createPlugin({
       if (newConfig.blocker === blockers.InPlayer && !isInjected()) {
         inject(contextBridge);
         await webFrame.executeJavaScript(this.script);
+      } else if (newConfig.blocker === blockers.WithBlocklists) {
+        // Switching InPlayer → WithBlocklists mid-session still needs the
+        // Cliqz preload hooks
+        await injectCliqzPreload();
       }
     },
   },

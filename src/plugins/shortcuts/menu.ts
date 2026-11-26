@@ -58,14 +58,15 @@ export const onMenu = async ({
     );
 
     if (output) {
-      const newConfig = { ...config };
+      const newConfig = { ...config, global: { ...config.global } };
 
       for (const { value, accelerator } of output) {
         newConfig.global[value as keyof ShortcutsPluginConfig['global']] =
           accelerator;
       }
 
-      setConfig(config);
+      // Was `setConfig(config)` — the freshly built keybinds were never saved
+      setConfig(newConfig);
     }
     // Else -> pressed cancel
   }

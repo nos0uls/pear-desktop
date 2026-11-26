@@ -5,13 +5,14 @@ import { createServer as createHttpsServer } from 'node:https';
 import { serve, upgradeWebSocket } from '@hono/node-server';
 import { swaggerUI } from '@hono/swagger-ui';
 import { OpenAPIHono as Hono } from '@hono/zod-openapi';
+import { dialog } from 'electron';
 import { cors } from 'hono/cors';
 import { jwt } from 'hono/jwt';
 import { WebSocketServer } from 'ws';
 
 import { APPLICATION_NAME } from '@/i18n';
 import { registerCallback } from '@/providers/song-info';
-import { createBackend } from '@/utils';
+import { createBackend, LoggerPrefix } from '@/utils';
 
 import { API_VERSION } from './api-version';
 import { registerAuth, registerControl, registerWebsocket } from './routes';
@@ -26,6 +27,12 @@ import type {
   VolumeState,
 } from '@/types/datahost-get-state';
 import type { MiddlewareHandler } from 'hono';
+
+// Hostnames that only accept connections from the local machine
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+// Origins that are served from the local machine itself
+const LOOPBACK_ORIGIN =
+  /^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(:\d+)?$/;
 
 export const backend = createBackend<BackendType, APIServerConfig>({
   async start(ctx) {
@@ -56,6 +63,7 @@ export const backend = createBackend<BackendType, APIServerConfig>({
     );
 
     this.run(config);
+    this.oldConfig = config;
   },
   stop() {
     this.end();
@@ -73,22 +81,47 @@ export const backend = createBackend<BackendType, APIServerConfig>({
       return;
     }
 
-    this.end();
-    this.run(config);
     this.oldConfig = config;
+    // server.close() is async — rebind only after the port is actually freed,
+    // otherwise the new listen() races it into EADDRINUSE
+    this.end(() => this.run(config));
   },
 
   // Custom
   init(backendCtx) {
     this.app = new Hono();
 
-    this.app.use('*', cors());
-
-    // for web remote control
+    // Permissive CORS and Private Network Access are only needed by
+    // companion apps when the server is explicitly bound to a non-loopback
+    // address. On a loopback bind, requests carrying a foreign Origin are
+    // rejected so arbitrary websites cannot drive the player.
     this.app.use('*', async (ctx, next) => {
-      ctx.header('Access-Control-Allow-Private-Network', 'true');
-      await next();
+      const config = await backendCtx.getConfig();
+      if (!LOOPBACK_HOSTS.has(config.hostname)) {
+        // for web remote control
+        ctx.header('Access-Control-Allow-Private-Network', 'true');
+        return await next();
+      }
+
+      const origin = ctx.req.header('origin');
+      if (origin && !LOOPBACK_ORIGIN.test(origin)) {
+        ctx.status(403);
+        return ctx.body('Forbidden');
+      }
+
+      return await next();
     });
+
+    this.app.use(
+      '*',
+      cors({
+        origin: async (requestOrigin) => {
+          const config = await backendCtx.getConfig();
+          if (!LOOPBACK_HOSTS.has(config.hostname)) return '*';
+          return LOOPBACK_ORIGIN.test(requestOrigin) ? requestOrigin : null;
+        },
+      }),
+    );
 
     // middlewares
     const jwtGuard: MiddlewareHandler = async (ctx, next) => {
@@ -173,6 +206,7 @@ export const backend = createBackend<BackendType, APIServerConfig>({
 
     try {
       const wss = new WebSocketServer({ noServer: true });
+      this.wss = wss;
       const serveOptions =
         config.useHttps && config.certPath && config.keyPath
           ? {
@@ -195,12 +229,40 @@ export const backend = createBackend<BackendType, APIServerConfig>({
             };
 
       this.server = serve(serveOptions);
+      this.server.on('error', (err: Error) => {
+        const { code } = err as NodeJS.ErrnoException;
+        const message =
+          code === 'EADDRINUSE'
+            ? `Failed to bind ${config.hostname}:${config.port} - address already in use`
+            : err.message;
+        console.error(LoggerPrefix, '[API Server]', message);
+        dialog.showErrorBox(`${APPLICATION_NAME} API Server`, message);
+      });
     } catch (err) {
-      console.error(err);
+      console.error(LoggerPrefix, '[API Server]', err);
+      dialog.showErrorBox(
+        `${APPLICATION_NAME} API Server`,
+        err instanceof Error ? err.message : String(err),
+      );
     }
   },
-  end() {
-    this.server?.close();
-    this.server = undefined;
+  end(onClosed?: () => void) {
+    // Upgraded WebSocket connections are not tracked by server.close();
+    // terminate them so clients stop receiving a dead server's state
+    this.wss?.clients.forEach((client) => client.terminate());
+    this.wss?.close();
+    this.wss = undefined;
+
+    const server = this.server;
+    if (server) {
+      // Force-close lingering keep-alive connections so the port is freed
+      if ('closeAllConnections' in server) {
+        server.closeAllConnections();
+      }
+      server.close(() => onClosed?.());
+      this.server = undefined;
+    } else {
+      onClosed?.();
+    }
   },
 });

@@ -53,9 +53,17 @@ export const register = (
   const sockets = new Set<WSContext<WebSocketLike>>();
 
   const send = (type: DataTypes, state: Partial<PlayerState>) => {
-    sockets.forEach((socket) =>
-      socket.send(JSON.stringify({ type, ...state })),
-    );
+    const message = JSON.stringify({ type, ...state });
+    sockets.forEach((socket) => {
+      try {
+        socket.send(message);
+      } catch {
+        // Socket is mid-terminate (end() kills clients without waiting
+        // for their 'close' event) — a dead client must not break the
+        // broadcast loop
+        sockets.delete(socket);
+      }
+    });
   };
 
   const createPlayerState = ({
@@ -163,14 +171,22 @@ export const register = (
 
           try {
             const payload = await verify(token, config.secret, 'HS256');
-            const parsedPayload = await JWTPayloadSchema.safeParseAsync(payload);
+            const parsedPayload =
+              await JWTPayloadSchema.safeParseAsync(payload);
 
-            if (!parsedPayload.success || !config.authorizedClients.includes(parsedPayload.data.id)) {
+            if (
+              !parsedPayload.success ||
+              !config.authorizedClients.includes(parsedPayload.data.id)
+            ) {
               ws.close(1008, 'Unauthorized');
               return;
             }
           } catch (err) {
-            console.error(LoggerPrefix, 'WebSocket authentication failed:', err);
+            console.error(
+              LoggerPrefix,
+              'WebSocket authentication failed:',
+              err,
+            );
             ws.close(1008, 'Unauthorized');
             return;
           }

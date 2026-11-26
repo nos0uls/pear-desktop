@@ -313,11 +313,16 @@ const authenticate = async (
         });
       });
     } else {
-      // wait for the previous window to close
-      while (authWindowOpened) {
-        // wait
-      }
-      resolve(latestAuthResult);
+      // wait for the previous window to close — a sync while-loop would
+      // deadlock the main process event loop
+      const waitForClose = () => {
+        if (authWindowOpened) {
+          setTimeout(waitForClose, 100);
+        } else {
+          resolve(latestAuthResult);
+        }
+      };
+      waitForClose();
     }
   });
 };

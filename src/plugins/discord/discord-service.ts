@@ -41,6 +41,11 @@ export class DiscordService {
    */
   lastProgressUpdate = 0;
   /**
+   * Wall-clock timestamp of the last {@link updateActivity} call — used to tell
+   * a real seek apart from normal progress between debounced time reports.
+   */
+  lastSeenAt = 0;
+  /**
    * Plugin configuration.
    */
   config?: DiscordPluginConfig;
@@ -136,10 +141,12 @@ export class DiscordService {
       songInfo.songDuration > 0 &&
       typeof songInfo.elapsedSeconds === 'number'
     ) {
-      const songStartTime = Date.now() - (songInfo.elapsedSeconds * 1000);
+      const elapsedMs = songInfo.elapsedSeconds * 1000;
+      const durationMs = songInfo.songDuration * 1000;
+      const songStartTime = Date.now() - elapsedMs;
       activityInfo.startTimestamp = Math.floor(songStartTime / 1000);
       activityInfo.endTimestamp = Math.floor(
-        (songStartTime + (songInfo.songDuration * 1000)) / 1000,
+        (songStartTime + durationMs) / 1000,
       );
     }
 
@@ -176,6 +183,7 @@ export class DiscordService {
     this.ready = false;
     this.lastSongInfo = undefined;
     this.lastProgressUpdate = 0;
+    this.lastSeenAt = 0;
     this.timerManager.clearAll();
     if (is.dev()) {
       console.log(LoggerPrefix, t('plugins.discord.backend.disconnected'));
@@ -227,7 +235,9 @@ export class DiscordService {
       this.timerManager.clear(TimerKey.DiscordConnectRetry);
       return;
     }
-    this.connectWithRetry();
+    this.connectWithRetry().catch(() => {
+      // Retry loop — failures are already surfaced via dialogs/listeners
+    });
   };
 
   /**
@@ -311,9 +321,20 @@ export class DiscordService {
 
     const songChanged = songInfo.videoId !== this.lastSongInfo?.videoId;
     const pauseChanged = songInfo.isPaused !== this.lastSongInfo?.isPaused;
+    // TimeChanged reports arrive debounced (~5s apart), so comparing the raw
+    // elapsed delta against the 2s isSeek threshold flags *every* progress tick
+    // as a seek and the PROGRESS_THROTTLE_MS path never runs. Compare against
+    // the expected elapsed (previous value + wall-clock gap) instead — a real
+    // seek deviates from it.
+    const expectedElapsedSeconds =
+      this.lastSongInfo === undefined
+        ? elapsedSeconds
+        : (this.lastSongInfo.elapsedSeconds ?? 0) +
+          (this.lastSongInfo.isPaused
+            ? 0
+            : Math.max(0, (now - this.lastSeenAt) / 1000));
     const seeked =
-      !songChanged &&
-      isSeek(this.lastSongInfo?.elapsedSeconds ?? 0, elapsedSeconds);
+      !songChanged && isSeek(expectedElapsedSeconds, elapsedSeconds);
 
     if (
       (songChanged || pauseChanged || seeked) &&
@@ -373,6 +394,7 @@ export class DiscordService {
         remainingThrottle,
       );
     }
+    this.lastSeenAt = now;
     this.lastSongInfo = { ...songInfo };
   }
 
