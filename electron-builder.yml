@@ -13,6 +13,8 @@ files:
   - '!node_modules/**/*.ts'
 asarUnpack:
   - assets
+  # ffmpeg.wasm spawns a worker thread, which cannot run from inside asar
+  - node_modules/@ffmpeg.wasm/core-mt/**
 mac:
   identity: null
   target:
