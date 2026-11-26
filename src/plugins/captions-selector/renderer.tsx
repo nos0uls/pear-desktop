@@ -38,6 +38,7 @@ export default createRenderer<
     api: MusicPlayer | null;
     config: CaptionsSelectorConfig | null;
     videoChangeListener: () => void;
+    dispose?: () => void;
   },
   CaptionsSelectorConfig
 >({
@@ -74,16 +75,15 @@ export default createRenderer<
     document
       .querySelector('video')
       ?.removeEventListener('peard:src-changed', this.videoChangeListener);
-    if (this.captionsSettingsButton) {
-      document
-        .querySelector('.right-controls-buttons')
-        ?.removeChild(this.captionsSettingsButton);
-    }
+    // Disposing the render root removes the button from .right-controls-buttons
+    this.dispose?.();
+    this.dispose = undefined;
+    this.captionsSettingsButton = undefined;
   },
   onPlayerApiReady(playerApi, { ipc, setConfig }) {
     this.api = playerApi;
 
-    render(
+    this.dispose = render(
       () => (
         <Show when={!hidden()}>
           <CaptionsSettingButton
@@ -144,7 +144,7 @@ export default createRenderer<
                 );
               }
             }}
-            ref={this.captionsSettingsButton}
+            ref={(el) => (this.captionsSettingsButton = el)}
           />
         </Show>
       ),

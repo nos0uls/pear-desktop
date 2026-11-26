@@ -106,6 +106,11 @@ export default createPlugin({
 
   renderer: {
     config: null as VideoTogglePluginConfig | null,
+    playbackModeObserver: null as MutationObserver | null,
+    thumbnailObserver: null as MutationObserver | null,
+    videoStartedHandler: null as (() => void) | null,
+    disposeButton: null as (() => void) | null,
+    switchButtonContainer: null as HTMLDivElement | null,
     applyStyleClass: (config: VideoTogglePluginConfig) => {
       if (config.forceHide) {
         document.body.classList.add('video-toggle-force-hide');
@@ -113,6 +118,11 @@ export default createPlugin({
       } else if (!config.mode || config.mode === 'custom') {
         document.body.classList.add('video-toggle-custom-mode');
         document.body.classList.remove('video-toggle-force-hide');
+      } else {
+        // 'native'/'disabled' modes use neither class — drop leftovers from a
+        // previously selected mode
+        document.body.classList.remove('video-toggle-force-hide');
+        document.body.classList.remove('video-toggle-custom-mode');
       }
     },
     async start({ getConfig }) {
@@ -151,7 +161,7 @@ export default createPlugin({
         }
       }
     },
-    async onPlayerApiReady(api, { getConfig }) {
+    async onPlayerApiReady(api, { getConfig, setConfig }) {
       const [showButton, setShowButton] = createSignal(true);
 
       const config = await getConfig();
@@ -171,13 +181,18 @@ export default createPlugin({
       const switchButtonContainer = document.createElement('div');
       switchButtonContainer.id = 'ytmd-video-toggle-switch-button-container';
       switchButtonContainer.style.display = 'flex';
-      render(
+      this.switchButtonContainer = switchButtonContainer;
+      this.disposeButton = render(
         () => (
           <Show when={showButton()}>
             <VideoSwitchButton
               onChange={(e) => {
                 const target = e.target as HTMLInputElement;
-
+                const hideVideo = !target.checked;
+                if (this.config) {
+                  this.config.hideVideo = hideVideo;
+                }
+                setConfig({ hideVideo });
                 setVideoState(target.checked);
               }}
               onClick={(e) => e.stopPropagation()}
@@ -199,15 +214,10 @@ export default createPlugin({
       };
 
       const setVideoState = (showVideo: boolean) => {
-        if (this.config) {
-          this.config.hideVideo = !showVideo;
-        }
-        window.mainConfig.plugins.setOptions('video-toggle', this.config);
-
         const checkbox = document.querySelector<HTMLInputElement>(
           '.video-switch-button-checkbox',
         ); // custom mode
-        if (checkbox) checkbox.checked = !this.config?.hideVideo;
+        if (checkbox) checkbox.checked = showVideo;
 
         if (player) {
           player.style.margin = showVideo ? '' : 'auto 0px';
@@ -216,6 +226,7 @@ export default createPlugin({
             showVideo ? 'OMV_PREFERRED' : 'ATV_PREFERRED',
           );
 
+          // TODO: audio-only still decodes video — needs YTM stream-level intervention
           document.querySelector<HTMLElement>(
             '#song-video.ytmusic-player',
           )!.style.display = showVideo ? 'block' : 'none';
@@ -271,6 +282,7 @@ export default createPlugin({
        */
       const forcePlaybackMode = () => {
         if (player) {
+          this.playbackModeObserver?.disconnect();
           const playbackModeObserver = new MutationObserver((mutations) => {
             for (const mutation of mutations) {
               if (mutation.target instanceof HTMLElement) {
@@ -285,11 +297,17 @@ export default createPlugin({
           playbackModeObserver.observe(player, {
             attributeFilter: ['playback-mode'],
           });
+          this.playbackModeObserver = playbackModeObserver;
         }
       };
 
       const observeThumbnail = () => {
-        const playbackModeObserver = new MutationObserver((mutations) => {
+        const img = document.querySelector(
+          '#song-image #img.style-scope.yt-img-shadow',
+        );
+        if (!img) return;
+        this.thumbnailObserver?.disconnect();
+        const thumbnailObserver = new MutationObserver((mutations) => {
           if (!player?.videoMode_) {
             return;
           }
@@ -305,10 +323,8 @@ export default createPlugin({
             }
           }
         });
-        playbackModeObserver.observe(
-          document.querySelector('#song-image #img.style-scope.yt-img-shadow')!,
-          { attributeFilter: ['src'] },
-        );
+        thumbnailObserver.observe(img, { attributeFilter: ['src'] });
+        this.thumbnailObserver = thumbnailObserver;
       };
 
       if (config.mode !== 'native' && config.mode != 'disabled') {
@@ -323,6 +339,7 @@ export default createPlugin({
           if (video) {
             video.style.height = 'auto';
           }
+          this.videoStartedHandler = videoStarted;
           video?.addEventListener('peard:src-changed', videoStarted);
           observeThumbnail();
           videoStarted();
@@ -348,6 +365,22 @@ export default createPlugin({
     onConfigChange(newConfig) {
       this.config = newConfig;
       this.applyStyleClass(newConfig);
+    },
+    stop() {
+      this.playbackModeObserver?.disconnect();
+      this.playbackModeObserver = null;
+      this.thumbnailObserver?.disconnect();
+      this.thumbnailObserver = null;
+      if (this.videoStartedHandler) {
+        document
+          .querySelector<HTMLVideoElement>('video')
+          ?.removeEventListener('peard:src-changed', this.videoStartedHandler);
+        this.videoStartedHandler = null;
+      }
+      this.disposeButton?.();
+      this.disposeButton = null;
+      this.switchButtonContainer?.remove();
+      this.switchButtonContainer = null;
     },
   },
 });

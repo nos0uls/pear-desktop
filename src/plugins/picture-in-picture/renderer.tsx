@@ -21,8 +21,41 @@ export const onPlayerApiReady = async (
 ) => {
   const config = await getConfig();
 
+  // Keyboard events targeting text fields (incl. inside shadow DOM) must not be
+  // hijacked — otherwise letters like 'f' can't be typed while in PiP
+  const isEditableEvent = (event: KeyboardEvent) => {
+    const target = event.composedPath()[0] ?? event.target;
+    return (
+      target instanceof HTMLElement &&
+      (target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.isContentEditable)
+    );
+  };
+
+  // While the whole window is the PiP, 'f' would toggle YTM's fullscreen and
+  // Escape is used to leave PiP — handle them on keydown only, in the renderer,
+  // where the event target is known
+  const pipKeydownListener = (event: KeyboardEvent) => {
+    if (isEditableEvent(event)) return;
+
+    const key = event.key.toLowerCase();
+    if (key === 'f') {
+      event.preventDefault();
+      event.stopPropagation();
+    } else if (key === 'escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      ipc.send('plugin:toggle-picture-in-picture');
+    }
+  };
+
   const togglePictureInPicture = async () => {
-    if ((await getConfig()).useNativePiP) {
+    const currentConfig = await getConfig();
+    // When the whole window already acts as the PiP, skip the native attempt —
+    // a successful requestPictureInPicture() here would stack native PiP on top
+    // of the shrunken window instead of restoring it
+    if (currentConfig.useNativePiP && !currentConfig.isInPiP) {
       const isInPiP = document.pictureInPictureElement !== null;
       const video = document.querySelector<HTMLVideoElement>('video');
       const togglePiP = () =>
@@ -34,7 +67,14 @@ export const onPlayerApiReady = async (
         await togglePiP();
         document.querySelector<HTMLButtonElement>('#icon')?.click(); // Close the menu
         return true;
-      } catch {}
+      } catch (error) {
+        // Failed to leave native PiP — don't shrink the window into the
+        // fallback mode on top of the still-active native PiP
+        if (isInPiP) {
+          console.warn('Failed to exit native picture-in-picture:', error);
+          return false;
+        }
+      }
     }
 
     ipc.send('plugin:toggle-picture-in-picture');
@@ -46,6 +86,7 @@ export const onPlayerApiReady = async (
     window.addEventListener('keydown', (event) => {
       if (
         keyEventAreEqual(event, hotkeyEvent) &&
+        !isEditableEvent(event) &&
         !document.querySelector<HTMLElement & { opened: boolean }>(
           'ytmusic-search-box',
         )?.opened
@@ -89,6 +130,12 @@ export const onPlayerApiReady = async (
   };
 
   ipc.on('peard:pip-toggle', (isPip: boolean) => {
+    if (isPip) {
+      window.addEventListener('keydown', pipKeydownListener, true);
+    } else {
+      window.removeEventListener('keydown', pipKeydownListener, true);
+    }
+
     if (exitFullScreenButton && player) {
       if (isPip) {
         exitFullScreenButton?.addEventListener('click', pipClickEventListener);

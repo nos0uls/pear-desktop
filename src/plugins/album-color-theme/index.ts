@@ -70,45 +70,29 @@ export default createPlugin({
     ];
   },
   renderer: {
-    playerPage: null as HTMLElement | null,
-    navBarBackground: null as HTMLElement | null,
-    ytmusicPlayerBar: null as HTMLElement | null,
-    playerBarBackground: null as HTMLElement | null,
-    sidebarBig: null as HTMLElement | null,
-    sidebarSmall: null as HTMLElement | null,
-    ytmusicAppLayout: null as HTMLElement | null,
     color: null as ColorInstance | null,
     darkColor: null as ColorInstance | null,
+    videoDataChangeListener: null as ((event: Event) => void) | null,
+    lastThumbnailUrl: null as string | null,
+    colorSheet: null as CSSStyleSheet | null,
 
-    start() {
-      this.playerPage = document.querySelector<HTMLElement>('#player-page');
-      this.navBarBackground = document.querySelector<HTMLElement>(
-        '#nav-bar-background',
-      );
-      this.ytmusicPlayerBar =
-        document.querySelector<HTMLElement>('ytmusic-player-bar');
-      this.playerBarBackground = document.querySelector<HTMLElement>(
-        '#player-bar-background',
-      );
-      this.sidebarBig = document.querySelector<HTMLElement>('#guide-wrapper');
-      this.sidebarSmall = document.querySelector<HTMLElement>(
-        '#mini-guide-background',
-      );
-      this.ytmusicAppLayout = document.querySelector<HTMLElement>('#layout');
-    },
     async onPlayerApiReady(playerApi, { getConfig }) {
       const config = await getConfig();
       (this as Renderer).onConfigChange(config);
 
       const fastAverageColor = new FastAverageColor();
 
-      document.addEventListener('videodatachange', async (event) => {
-        if (event.detail.name !== 'dataloaded') return;
+      this.videoDataChangeListener = async (event: Event) => {
+        if (
+          (event as CustomEvent<{ name: string }>).detail.name !== 'dataloaded'
+        )
+          return;
 
         const playerResponse = playerApi.getPlayerResponse();
         const thumbnail =
           playerResponse?.videoDetails?.thumbnail?.thumbnails?.at(0);
-        if (!thumbnail) return;
+        if (!thumbnail || thumbnail.url === this.lastThumbnailUrl) return;
+        this.lastThumbnailUrl = thumbnail.url;
 
         const albumColor = await fastAverageColor
           .getColorAsync(thumbnail.url)
@@ -141,6 +125,9 @@ export default createPlugin({
           document.documentElement.style.setProperty(DARK_COLOR_KEY, '0, 0, 0');
         }
 
+        // window.mainConfig is the only renderer-side way to read another
+        // plugin's config (getConfig is plugin-scoped); it stays fresh via
+        // the store's `watch: true` file resnapshot, not a load-time snapshot
         let alpha: number | null = null;
         if (await window.mainConfig.plugins.isEnabled('transparent-player')) {
           const value: unknown = window.mainConfig.get(
@@ -151,7 +138,11 @@ export default createPlugin({
           }
         }
         (this as Renderer).updateColor(alpha ?? 1);
-      });
+      };
+      document.addEventListener(
+        'videodatachange',
+        this.videoDataChangeListener,
+      );
     },
     onConfigChange(config) {
       document.documentElement.style.setProperty(
@@ -160,6 +151,28 @@ export default createPlugin({
       );
       if (config.enableSeekbar) document.body.classList.add('seekbar-theme');
       else document.body.classList.remove('seekbar-theme');
+    },
+    stop() {
+      if (this.videoDataChangeListener) {
+        document.removeEventListener(
+          'videodatachange',
+          this.videoDataChangeListener,
+        );
+        this.videoDataChangeListener = null;
+      }
+      if (this.colorSheet) {
+        document.adoptedStyleSheets = document.adoptedStyleSheets.filter(
+          (sheet) => sheet !== this.colorSheet,
+        );
+        this.colorSheet = null;
+      }
+      this.color = null;
+      this.darkColor = null;
+      this.lastThumbnailUrl = null;
+      document.documentElement.style.removeProperty(COLOR_KEY);
+      document.documentElement.style.removeProperty(DARK_COLOR_KEY);
+      document.documentElement.style.removeProperty(RATIO_KEY);
+      document.body.classList.remove('seekbar-theme');
     },
     getMixedColor(
       color: string,
@@ -235,16 +248,26 @@ export default createPlugin({
       };
 
       const getMixedColor = (this as Renderer).getMixedColor.bind(this);
-      Object.entries(variableMap).map(([variable, color]) => {
-        const key = colorKeyMap[variable] ?? COLOR_KEY;
-        const ratio = ratioMap[variable] ?? undefined;
+      // Batch all overrides into a single adopted stylesheet rule instead
+      // of ~45 individual inline `setProperty(..., 'important')` writes;
+      // `!important` is preserved and the sheet is removed on stop()
+      const declarations = Object.entries(variableMap)
+        .map(([variable, color]) => {
+          const key = colorKeyMap[variable] ?? COLOR_KEY;
+          const ratio = ratioMap[variable] ?? undefined;
 
-        document.documentElement.style.setProperty(
-          variable,
-          getMixedColor(color, key, alpha, ratio),
-          'important',
-        );
-      });
+          return `${variable}: ${getMixedColor(color, key, alpha, ratio)} !important;`;
+        })
+        .join('');
+
+      if (!this.colorSheet) {
+        this.colorSheet = new CSSStyleSheet();
+        document.adoptedStyleSheets = [
+          ...document.adoptedStyleSheets,
+          this.colorSheet,
+        ];
+      }
+      this.colorSheet.replaceSync(`:root { ${declarations} }`);
     },
   },
 });

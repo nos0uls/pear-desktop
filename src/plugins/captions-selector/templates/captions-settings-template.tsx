@@ -1,6 +1,7 @@
 export interface CaptionsSettingsButtonProps {
   label: string;
   onClick: (event: MouseEvent) => void;
+  ref?: (el: HTMLElement) => void;
 }
 
 export const CaptionsSettingButton = (props: CaptionsSettingsButtonProps) => (
@@ -10,6 +11,7 @@ export const CaptionsSettingButton = (props: CaptionsSettingsButtonProps) => (
     class="player-captions-button style-scope ytmusic-player-bar"
     icon={'yt-icons:subtitles'}
     on:click={(e) => props.onClick(e)}
+    ref={props.ref}
     role={'button'}
     tabindex={0}
     title={props.label}

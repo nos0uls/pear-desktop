@@ -39,8 +39,6 @@ export const onMainLoad = async ({
       originalPosition = window.getPosition();
       originalSize = window.getSize();
 
-      window.webContents.addListener('before-input-event', blockShortcutsInPiP);
-
       window.setMaximizable(false);
       window.setFullScreenable(false);
 
@@ -55,10 +53,6 @@ export const onMainLoad = async ({
         window.setAlwaysOnTop(true, 'screen-saver', 1);
       }
     } else {
-      window.webContents.removeListener(
-        'before-input-event',
-        blockShortcutsInPiP,
-      );
       window.setMaximizable(true);
       window.setFullScreenable(true);
 
@@ -82,20 +76,6 @@ export const onMainLoad = async ({
     window.setSize(w, h);
 
     window.setWindowButtonVisibility?.(!isInPiP);
-  };
-
-  const blockShortcutsInPiP = (
-    event: Electron.Event,
-    input: Electron.Input,
-  ) => {
-    const key = input.key.toLowerCase();
-
-    if (key === 'f') {
-      event.preventDefault();
-    } else if (key === 'escape') {
-      togglePiP();
-      event.preventDefault();
-    }
   };
 
   config ??= await getConfig();

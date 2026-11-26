@@ -1,6 +1,5 @@
 import { t } from '@/i18n';
 import { createPlugin } from '@/utils';
-import { waitForElement } from '@/utils/wait-for-element';
 
 import { menu } from './menu';
 import style from './style.css?inline';
@@ -38,8 +37,10 @@ export default createPlugin({
     update: null as (() => void) | null,
     interval: null as NodeJS.Timeout | null,
     lastMediaType: null as 'video' | 'image' | null,
+    lastMediaElement: null as Element | null,
     lastVideoSource: null as string | null,
     lastImageSource: null as string | null,
+    observer: null as MutationObserver | null,
 
     async start({ getConfig }) {
       const config = await getConfig();
@@ -53,18 +54,19 @@ export default createPlugin({
 
       const songImage = document.querySelector<HTMLImageElement>('#song-image');
       const songVideo = document.querySelector<HTMLDivElement>('#song-video');
-      const image = songImage?.querySelector<HTMLImageElement>(
-        'yt-img-shadow > img',
-      );
-      const video = await waitForElement<HTMLVideoElement>(
-        '.html5-video-container > video',
-      );
 
-      const videoWrapper = document.querySelector(
-        '#song-video > .player-wrapper',
-      );
+      // Re-resolve per call — YTM can recreate the <video>/<img> elements,
+      // and listeners left on a detached node freeze the canvas forever
+      const getImage = () =>
+        songImage?.querySelector<HTMLImageElement>('yt-img-shadow > img') ??
+        null;
+      const getVideo = () =>
+        document.querySelector<HTMLVideoElement>(
+          '.html5-video-container > video',
+        );
 
       const injectBlurImage = () => {
+        const image = getImage();
         if (!songImage || !image) return null;
 
         this.lastImageSource = image.src;
@@ -94,6 +96,10 @@ export default createPlugin({
       };
 
       const injectBlurVideo = () => {
+        const video = getVideo();
+        const videoWrapper = document.querySelector(
+          '#song-video > .player-wrapper',
+        );
         if (!songVideo || !video || !videoWrapper) return null;
 
         this.lastVideoSource = video.src;
@@ -101,13 +107,10 @@ export default createPlugin({
         const blurCanvas = document.createElement('canvas');
         blurCanvas.classList.add('html5-blur-canvas');
 
-        const context = blurCanvas.getContext('2d', {
-          willReadFrequently: true,
-        });
+        const context = blurCanvas.getContext('2d');
 
         /* effect */
         let lastEffectWorkId: number | null = null;
-        let lastImageData: ImageData | null = null;
 
         const onSync = () => {
           if (typeof lastEffectWorkId === 'number')
@@ -124,17 +127,15 @@ export default createPlugin({
             if (!Number.isFinite(height)) height = width;
             if (!height) return;
 
-            context.globalAlpha = 1;
-            if (lastImageData) {
-              const frameOffset =
-                (1 / this.buffer) * (1000 / this.interpolationTime);
-              context.globalAlpha = 1 - (frameOffset * 2); // because of alpha value must be < 1
-              context.putImageData(lastImageData, 0, 0);
-              context.globalAlpha = frameOffset;
-            }
+            const frameOffset = Math.min(
+              1,
+              Math.max(
+                0.05,
+                (1 / this.buffer) * (1000 / this.interpolationTime),
+              ),
+            );
+            context.globalAlpha = frameOffset;
             context.drawImage(video, 0, 0, width, height);
-
-            lastImageData = context.getImageData(0, 0, width, height); // current image data
 
             lastEffectWorkId = null;
           });
@@ -165,15 +166,6 @@ export default createPlugin({
 
         /* hooking */
         let canvasInterval: NodeJS.Timeout | null = null;
-        canvasInterval = setInterval(
-          onSync,
-          Math.max(1, Math.ceil(1000 / this.buffer)),
-        );
-
-        const onPause = () => {
-          if (canvasInterval) clearInterval(canvasInterval);
-          canvasInterval = null;
-        };
         const onPlay = () => {
           if (canvasInterval) clearInterval(canvasInterval);
           canvasInterval = setInterval(
@@ -181,8 +173,16 @@ export default createPlugin({
             Math.max(1, Math.ceil(1000 / this.buffer)),
           );
         };
-        songVideo.addEventListener('pause', onPause);
-        songVideo.addEventListener('play', onPlay);
+        const onPause = () => {
+          if (canvasInterval) clearInterval(canvasInterval);
+          canvasInterval = null;
+        };
+
+        /* media events don't bubble — they must be hooked on the
+           video element itself, not on its #song-video wrapper */
+        video.addEventListener('pause', onPause);
+        video.addEventListener('play', onPlay);
+        if (!video.paused) onPlay();
 
         /* injecting */
         videoWrapper.prepend(blurCanvas);
@@ -190,9 +190,11 @@ export default createPlugin({
         /* cleanup */
         return () => {
           if (canvasInterval) clearInterval(canvasInterval);
+          if (typeof lastEffectWorkId === 'number')
+            cancelAnimationFrame(lastEffectWorkId);
 
-          songVideo.removeEventListener('pause', onPause);
-          songVideo.removeEventListener('play', onPlay);
+          video.removeEventListener('pause', onPause);
+          video.removeEventListener('play', onPlay);
 
           if (blurCanvas.isConnected) blurCanvas.remove();
         };
@@ -200,14 +202,8 @@ export default createPlugin({
 
       const isVideoMode = () => {
         const songVideo = document.querySelector<HTMLDivElement>('#song-video');
-        if (!songVideo) {
-          this.lastMediaType = 'image';
-          return false;
-        }
-
-        const isVideo = getComputedStyle(songVideo).display !== 'none';
-        this.lastMediaType = isVideo ? 'video' : 'image';
-        return isVideo;
+        if (!songVideo) return false;
+        return getComputedStyle(songVideo).display !== 'none';
       };
 
       const playerPage = document.querySelector<HTMLElement>('#player-page');
@@ -217,21 +213,26 @@ export default createPlugin({
         const isPageOpen = ytmusicAppLayout?.hasAttribute('player-page-open');
         if (isPageOpen) {
           const isVideo = isVideoMode();
-          if (!force) {
-            if (
-              this.lastMediaType === 'video' &&
-              this.lastVideoSource === video?.src
-            )
-              return false;
-            if (
-              this.lastMediaType === 'image' &&
-              this.lastImageSource === image?.src
-            )
-              return false;
+          const mediaType = isVideo ? 'video' : 'image';
+          const mediaElement = isVideo ? getVideo() : getImage();
+          if (!force && this.lastMediaType === mediaType) {
+            // Same mode + same element + same source → nothing to redo.
+            // Element identity matters: a recreated <video> with the same
+            // src still needs a rebuild or listeners stay detached
+            const sameElement = mediaElement === this.lastMediaElement;
+            const sameSource = isVideo
+              ? this.lastVideoSource === mediaElement?.src
+              : this.lastImageSource ===
+                (mediaElement as HTMLImageElement | null)?.src;
+            if (sameElement && sameSource) return false;
           }
           this.unregister?.();
           this.unregister =
             (isVideo ? injectBlurVideo() : injectBlurImage()) ?? null;
+          if (this.unregister) {
+            this.lastMediaType = mediaType;
+            this.lastMediaElement = mediaElement;
+          }
         } else {
           this.unregister?.();
           this.unregister = null;
@@ -239,9 +240,14 @@ export default createPlugin({
       };
 
       /* needed for switching between different views (e.g. miniplayer) */
-      const observer = new MutationObserver((mutationsList) => {
+      this.observer = new MutationObserver((mutationsList) => {
         for (const mutation of mutationsList) {
-          if (mutation.type === 'attributes') {
+          // 'style' mutations fire per frame during the open/close
+          // animation and would force a rebuild every frame
+          if (
+            mutation.type === 'attributes' &&
+            mutation.attributeName !== 'style'
+          ) {
             injectBlurElement(true);
             break;
           }
@@ -249,10 +255,14 @@ export default createPlugin({
       });
 
       if (playerPage) {
-        observer.observe(playerPage, { attributes: true });
+        this.observer.observe(playerPage, { attributes: true });
 
         /* fallback ticker for when the observer isn't triggered */
         this.interval = setInterval(injectBlurElement, 1000);
+      }
+      if (ytmusicAppLayout) {
+        /* player-ui-state / player-page-open live on the layout element */
+        this.observer.observe(ytmusicAppLayout, { attributes: true });
       }
     },
     onConfigChange(newConfig) {
@@ -269,7 +279,17 @@ export default createPlugin({
     stop() {
       this.update = null;
       this.unregister?.();
-      if (this.interval) clearInterval(this.interval);
+      this.unregister = null;
+      this.observer?.disconnect();
+      this.observer = null;
+      if (this.interval) {
+        clearInterval(this.interval);
+        this.interval = null;
+      }
+      this.lastMediaType = null;
+      this.lastMediaElement = null;
+      this.lastVideoSource = null;
+      this.lastImageSource = null;
     },
   },
 });

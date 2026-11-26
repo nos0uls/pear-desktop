@@ -18,6 +18,7 @@ export default createPlugin<
     api: MusicPlayer | null;
     config: CaptionsSelectorConfig | null;
     videoChangeListener: () => void;
+    dispose?: () => void;
   },
   CaptionsSelectorConfig
 >({
