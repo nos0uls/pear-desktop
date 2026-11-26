@@ -7,7 +7,6 @@ import { BG, type BgConfig } from 'bgutils-js';
 import { app, type BrowserWindow, dialog, ipcMain } from 'electron';
 import is from 'electron-is';
 import filenamify from 'filenamify';
-import lazyVar from 'lazy-var';
 import NodeID3 from 'node-id3';
 import {
   Innertube,
@@ -34,6 +33,7 @@ import {
 import {
   cropMaxWidth,
   getFolder,
+  lazyRetry,
   sendFeedback as sendFeedback_,
   setBadge,
 } from './utils';
@@ -46,7 +46,7 @@ import type { GetPlayerResponse } from '@/types/get-player-response';
 
 type CustomSongInfo = SongInfo & { trackId?: string };
 
-const ffmpeg = lazyVar.lazy(async () =>
+const ffmpeg = lazyRetry(async () =>
   (await import('@ffmpeg.wasm/main')).createFFmpeg({
     log: false,
     logger() {}, // Console.log,
@@ -55,27 +55,106 @@ const ffmpeg = lazyVar.lazy(async () =>
 );
 const ffmpegMutex = new Mutex();
 
-Platform.shim.eval = (
-  data: Types.BuildScriptResult,
-  env: Record<string, Types.VMPrimative>,
-) => {
-  const properties = [];
+// File paths with a download in flight — guards against two concurrent
+// downloads racing to write the same file.
+const inFlightDownloads = new Set<string>();
 
-  if (env.n) {
-    properties.push(`n: exportedVars.nFunction("${env.n}")`);
+// Progress feedback (IPC + progress bar) is throttled to this interval;
+// discrete status messages and the final update always go through.
+const PROGRESS_FEEDBACK_INTERVAL_MS = 250;
+
+// Lazily initialized on first download — Innertube + BotGuard PoToken cost
+// several seconds (network + CPU) and must not run at app startup.
+const yt = lazyRetry(async () => {
+  Platform.shim.eval = (
+    data: Types.BuildScriptResult,
+    env: Record<string, Types.VMPrimative>,
+  ) => {
+    const properties = [];
+
+    if (env.n) {
+      properties.push(`n: exportedVars.nFunction("${env.n}")`);
+    }
+
+    if (env.sig) {
+      properties.push(`sig: exportedVars.sigFunction("${env.sig}")`);
+    }
+
+    const code = `${data.output}\nreturn { ${properties.join(', ')} }`;
+
+    // oxlint-disable-next-line typescript/no-unsafe-return,typescript/no-implied-eval,typescript/no-unsafe-call
+    return new Function(code)();
+  };
+
+  const instance = await Innertube.create({
+    cache: new UniversalCache(false),
+    cookie: await getCookieFromWindow(win),
+    generate_session_locally: true,
+    fetch: getNetFetchAsFetch(),
+  });
+
+  const requestKey = 'O43z0dpjhgX20SCx4KAo';
+  const visitorData = instance.session.context.client.visitorData;
+
+  if (visitorData) {
+    const cleanUp = (context: Partial<typeof globalThis>) => {
+      delete context.window;
+      delete context.document;
+    };
+
+    try {
+      const [width, height] = win.getSize();
+      // emulate jsdom using linkedom
+      const window = new (await import('happy-dom')).Window({
+        width,
+        height,
+        console,
+      });
+      const document = window.document;
+
+      Object.assign(globalThis, {
+        window,
+        document,
+      });
+
+      const bgConfig: BgConfig = {
+        fetch: getNetFetchAsFetch(),
+        globalObj: globalThis,
+        identifier: visitorData,
+        requestKey,
+      };
+
+      const bgChallenge = await BG.Challenge.create(bgConfig);
+      const interpreterJavascript =
+        bgChallenge?.interpreterJavascript
+          .privateDoNotAccessOrElseSafeScriptWrappedValue;
+
+      if (interpreterJavascript) {
+        // This is a workaround to run the interpreterJavascript code
+        // Maybe there is a better way to do this (e.g. https://github.com/Siubaak/sval ?)
+        // oxlint-disable-next-line typescript/no-implied-eval,typescript/no-unsafe-call
+        new Function(interpreterJavascript)();
+
+        const poTokenResult = await BG.PoToken.generate({
+          program: bgChallenge.program,
+          globalName: bgChallenge.globalName,
+          bgConfig,
+        }).finally(() => {
+          cleanUp(globalThis);
+        });
+
+        instance.session.po_token = poTokenResult.poToken;
+      } else {
+        cleanUp(globalThis);
+      }
+    } catch {
+      cleanUp(globalThis);
+    }
   }
 
-  if (env.sig) {
-    properties.push(`sig: exportedVars.sigFunction("${env.sig}")`);
-  }
+  return instance;
+});
 
-  const code = `${data.output}\nreturn { ${properties.join(', ')} }`;
-
-  // oxlint-disable-next-line typescript/no-unsafe-return,typescript/no-implied-eval,typescript/no-unsafe-call
-  return new Function(code)();
-};
-
-let yt: Innertube;
 let win: BrowserWindow;
 let playingUrl: string;
 
@@ -147,72 +226,6 @@ export const onMainLoad = async ({
   win = _win;
   config = await getConfig();
 
-  yt = await Innertube.create({
-    cache: new UniversalCache(false),
-    cookie: await getCookieFromWindow(win),
-    generate_session_locally: true,
-    fetch: getNetFetchAsFetch(),
-  });
-
-  const requestKey = 'O43z0dpjhgX20SCx4KAo';
-  const visitorData = yt.session.context.client.visitorData;
-
-  if (visitorData) {
-    const cleanUp = (context: Partial<typeof globalThis>) => {
-      delete context.window;
-      delete context.document;
-    };
-
-    try {
-      const [width, height] = win.getSize();
-      // emulate jsdom using linkedom
-      const window = new (await import('happy-dom')).Window({
-        width,
-        height,
-        console,
-      });
-      const document = window.document;
-
-      Object.assign(globalThis, {
-        window,
-        document,
-      });
-
-      const bgConfig: BgConfig = {
-        fetch: getNetFetchAsFetch(),
-        globalObj: globalThis,
-        identifier: visitorData,
-        requestKey,
-      };
-
-      const bgChallenge = await BG.Challenge.create(bgConfig);
-      const interpreterJavascript =
-        bgChallenge?.interpreterJavascript
-          .privateDoNotAccessOrElseSafeScriptWrappedValue;
-
-      if (interpreterJavascript) {
-        // This is a workaround to run the interpreterJavascript code
-        // Maybe there is a better way to do this (e.g. https://github.com/Siubaak/sval ?)
-        // oxlint-disable-next-line typescript/no-implied-eval,typescript/no-unsafe-call
-        new Function(interpreterJavascript)();
-
-        const poTokenResult = await BG.PoToken.generate({
-          program: bgChallenge.program,
-          globalName: bgChallenge.globalName,
-          bgConfig,
-        }).finally(() => {
-          cleanUp(globalThis);
-        });
-
-        yt.session.po_token = poTokenResult.poToken;
-      } else {
-        cleanUp(globalThis);
-      }
-    } catch {
-      cleanUp(globalThis);
-    }
-  }
-
   ipc.handle('download-song', (url: string) => downloadSong(url));
   ipc.on('peard:video-src-changed', (data: GetPlayerResponse) => {
     playingUrl = data.microformat.microformatDataRenderer.urlCanonical;
@@ -230,8 +243,8 @@ export const onConfigChange = (newConfig: DownloaderPluginConfig) => {
 
 export async function downloadSong(
   url: string,
-  playlistFolder?: string ,
-  trackId?: string ,
+  playlistFolder?: string,
+  trackId?: string,
   increasePlaylistProgress: (value: number) => void = () => {},
 ) {
   let resolvedName;
@@ -251,8 +264,8 @@ export async function downloadSong(
 
 export async function downloadSongFromId(
   id: string,
-  playlistFolder?: string ,
-  trackId?: string ,
+  playlistFolder?: string,
+  trackId?: string,
   increasePlaylistProgress: (value: number) => void = () => {},
 ) {
   let resolvedName;
@@ -329,12 +342,26 @@ async function downloadSongUnsafe(
   isId: boolean,
   idOrUrl: string,
   setName: (name: string) => void,
-  playlistFolder?: string ,
-  trackId?: string ,
+  playlistFolder?: string,
+  trackId?: string,
   increasePlaylistProgress: (value: number) => void = () => {},
 ) {
+  let lastProgressFeedbackTime = 0;
   const sendFeedback = (message: unknown, progress?: number) => {
     if (!playlistFolder) {
+      // Intermediate progress updates (one per downloaded chunk / ffmpeg
+      // progress tick) would flood IPC — throttle them; status messages and
+      // the final/reset values (-1, 1, 2, undefined) always go through.
+      const isThrottledProgress =
+        typeof progress === 'number' && progress >= 0 && progress < 1;
+      const now = Date.now();
+      if (
+        isThrottledProgress &&
+        now - lastProgressFeedbackTime < PROGRESS_FEEDBACK_INTERVAL_MS
+      ) {
+        return;
+      }
+      lastProgressFeedbackTime = now;
       sendFeedback_(win, message);
       if (progress && !isNaN(progress)) {
         win.setProgressBar(progress);
@@ -355,7 +382,9 @@ async function downloadSongUnsafe(
       );
   }
 
-  let info: YTMusic.TrackInfo | YT.VideoInfo = await yt.music.getInfo(id);
+  let info: YTMusic.TrackInfo | YT.VideoInfo = await (
+    await yt.get()
+  ).music.getInfo(id);
 
   if (!info) {
     throw new Error(
@@ -370,8 +399,7 @@ async function downloadSongUnsafe(
 
   metadata.trackId = trackId;
 
-  const dir =
-    playlistFolder || config.downloadFolder || app.getPath('downloads');
+  const dir = getFolder(playlistFolder || config.downloadFolder);
   const name = `${metadata.artist ? `${metadata.artist} - ` : ''}${
     metadata.title
   }`;
@@ -441,50 +469,61 @@ async function downloadSongUnsafe(
     return;
   }
 
-  const stream = await info.download(downloadOptions);
-
-  console.info(
-    t('plugins.downloader.backend.feedback.download-info', {
-      artist: metadata.artist,
-      title: metadata.title,
-      videoId: metadata.videoId,
-    }),
-  );
-
-  const iterableStream = Utils.streamToIterable(stream);
-
-  if (!existsSync(dir)) {
-    mkdirSync(dir);
+  // Another concurrent download is already writing to this file — skip
+  // silently: a feedback reset would clear the running download's progress
+  if (inFlightDownloads.has(filePath)) {
+    return;
   }
+  inFlightDownloads.add(filePath);
 
-  let fileBuffer = await iterableStreamToProcessedUint8Array(
-    iterableStream,
-    targetFileExtension,
-    metadata,
-    presetSetting?.ffmpegArgs ?? [],
-    format.content_length ?? 0,
-    sendFeedback,
-    increasePlaylistProgress,
-  );
+  try {
+    const stream = await info.download(downloadOptions);
 
-  if (fileBuffer && targetFileExtension === 'mp3') {
-    fileBuffer = await writeID3(
-      Buffer.from(fileBuffer),
-      metadata,
-      sendFeedback,
+    console.info(
+      t('plugins.downloader.backend.feedback.download-info', {
+        artist: metadata.artist,
+        title: metadata.title,
+        videoId: metadata.videoId,
+      }),
     );
-  }
 
-  if (fileBuffer) {
-    writeFileSync(filePath, fileBuffer);
-  }
+    const iterableStream = Utils.streamToIterable(stream);
 
-  sendFeedback(null, -1);
-  console.info(
-    t('plugins.downloader.backend.feedback.done', {
-      filePath,
-    }),
-  );
+    if (!existsSync(dir)) {
+      mkdirSync(dir);
+    }
+
+    let fileBuffer = await iterableStreamToProcessedUint8Array(
+      iterableStream,
+      targetFileExtension,
+      metadata,
+      presetSetting?.ffmpegArgs ?? [],
+      format.content_length ?? 0,
+      sendFeedback,
+      increasePlaylistProgress,
+    );
+
+    if (fileBuffer && targetFileExtension === 'mp3') {
+      fileBuffer = await writeID3(
+        Buffer.from(fileBuffer),
+        metadata,
+        sendFeedback,
+      );
+    }
+
+    if (fileBuffer) {
+      writeFileSync(filePath, fileBuffer);
+    }
+
+    sendFeedback(null, -1);
+    console.info(
+      t('plugins.downloader.backend.feedback.done', {
+        filePath,
+      }),
+    );
+  } finally {
+    inFlightDownloads.delete(filePath);
+  }
 }
 
 async function downloadChunks(
@@ -498,7 +537,9 @@ async function downloadChunks(
   for await (const chunk of stream) {
     downloaded += chunk.length;
     chunks.push(chunk);
-    const ratio = downloaded / contentLength;
+    // contentLength can be 0/unknown — clamp the ratio into [0, 1]
+    const ratio =
+      contentLength > 0 ? Math.min(1, downloaded / contentLength) : 0;
     const progress = Math.floor(ratio * 100);
     sendFeedback(
       t('plugins.downloader.backend.feedback.download-progress', {
@@ -522,9 +563,18 @@ async function iterableStreamToProcessedUint8Array(
   sendFeedback: (str: string, value?: number) => void,
   increasePlaylistProgress: (value: number) => void = () => {},
 ): Promise<Uint8Array | null> {
-  sendFeedback(t('plugins.downloader.backend.feedback.loading'), 2); // Indefinite progress bar after download
+  sendFeedback(t('plugins.downloader.backend.feedback.loading'), 2); // Indefinite progress bar while downloading
 
   const safeVideoName = randomBytes(32).toString('hex');
+
+  // The network download runs outside ffmpegMutex — only the transcode
+  // below is serialized, so concurrent downloads don't block each other.
+  const chunks = await downloadChunks(
+    stream,
+    contentLength,
+    sendFeedback,
+    increasePlaylistProgress,
+  );
 
   return await ffmpegMutex.runExclusive(async () => {
     try {
@@ -534,29 +584,22 @@ async function iterableStreamToProcessedUint8Array(
       }
 
       sendFeedback(t('plugins.downloader.backend.feedback.preparing-file'));
-      ffmpegInstance.FS(
-        'writeFile',
-        safeVideoName,
-        Buffer.concat(
-          await downloadChunks(
-            stream,
-            contentLength,
-            sendFeedback,
-            increasePlaylistProgress,
-          ),
-        ),
-      );
+      ffmpegInstance.FS('writeFile', safeVideoName, Buffer.concat(chunks));
 
       sendFeedback(t('plugins.downloader.backend.feedback.converting'));
 
       ffmpegInstance.setProgress(({ ratio }) => {
+        const clampedRatio = Number.isFinite(ratio)
+          ? Math.min(Math.max(ratio, 0), 1)
+          : 0;
         sendFeedback(
           t('plugins.downloader.backend.feedback.conversion-progress', {
-            percent: Math.floor(ratio * 100),
+            percent: Math.floor(clampedRatio * 100),
           }),
-          ratio,
+          clampedRatio,
         );
-        increasePlaylistProgress(0.15 + (ratio * 0.85));
+        const scaledRatio = clampedRatio * 0.85;
+        increasePlaylistProgress(0.15 + scaledRatio);
       });
 
       const safeVideoNameWithExtension = `${safeVideoName}.${extension}`;
@@ -569,7 +612,11 @@ async function iterableStreamToProcessedUint8Array(
           safeVideoNameWithExtension,
         );
       } finally {
-        ffmpegInstance.FS('unlink', safeVideoName);
+        try {
+          ffmpegInstance.FS('unlink', safeVideoName);
+        } catch {
+          // Best-effort MEMFS cleanup — must not mask the real error
+        }
       }
 
       sendFeedback(t('plugins.downloader.backend.feedback.saving'));
@@ -577,7 +624,11 @@ async function iterableStreamToProcessedUint8Array(
       try {
         return ffmpegInstance.FS('readFile', safeVideoNameWithExtension);
       } finally {
-        ffmpegInstance.FS('unlink', safeVideoNameWithExtension);
+        try {
+          ffmpegInstance.FS('unlink', safeVideoNameWithExtension);
+        } catch {
+          // Best-effort MEMFS cleanup
+        }
       }
     } catch (error: unknown) {
       sendError(error as Error, safeVideoName);
@@ -659,7 +710,7 @@ export async function downloadPlaylist(givenUrl?: string | URL) {
   let playlist: YTMusic.Playlist;
   const items: YTNodes.MusicResponsiveListItem[] = [];
   try {
-    playlist = await yt.music.getPlaylist(playlistId);
+    playlist = await (await yt.get()).music.getPlaylist(playlistId);
     if (playlist?.items) {
       const filteredItems = playlist.items.filter(
         (item): item is YTNodes.MusicResponsiveListItem =>
@@ -778,9 +829,21 @@ export async function downloadPlaylist(givenUrl?: string | URL) {
 
   const progressStep = 1 / items.length;
 
+  // Called per downloaded chunk / ffmpeg progress tick — throttle the
+  // progress bar updates; the final update of each item always goes through.
+  let lastProgressBarUpdate = 0;
   const increaseProgress = (itemPercentage: number) => {
+    const now = Date.now();
+    if (
+      itemPercentage < 1 &&
+      now - lastProgressBarUpdate < PROGRESS_FEEDBACK_INTERVAL_MS
+    ) {
+      return;
+    }
+    lastProgressBarUpdate = now;
     const currentProgress = (counter - 1) / (items.length ?? 1);
-    const newProgress = currentProgress + (progressStep * itemPercentage);
+    const stepProgress = progressStep * itemPercentage;
+    const newProgress = currentProgress + stepProgress;
     win.setProgressBar(newProgress);
   };
 
@@ -873,7 +936,9 @@ const getMetadata = (info: YTMusic.TrackInfo): CustomSongInfo => ({
 const getAndroidTvInfo = async (id: string): Promise<YT.VideoInfo> => {
   // GetInfo 404s with the bypass, so we use getBasicInfo instead
   // that's fine as we only need the streaming data
-  return await yt.getBasicInfo(id, {
+  return await (
+    await yt.get()
+  ).getBasicInfo(id, {
     client: 'TV_EMBEDDED',
   });
 };
