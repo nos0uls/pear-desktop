@@ -106,34 +106,42 @@ test('karaoke', () => {
         words: [
           {
             timeInMs: 40,
+            duration: 120,
             word: 'When',
           },
           {
             timeInMs: 160,
+            duration: 660,
             word: 'the',
           },
           {
             timeInMs: 820,
+            duration: 470,
             word: 'truth',
           },
           {
             timeInMs: 1290,
+            duration: 340,
             word: 'is',
           },
           {
             timeInMs: 1630,
+            duration: 1460,
             word: 'found',
           },
           {
             timeInMs: 3090,
+            duration: 280,
             word: 'to',
           },
           {
             timeInMs: 3370,
+            duration: 2550,
             word: 'be',
           },
           {
             timeInMs: 5920,
+            duration: 1000,
             word: 'lies',
           },
         ],

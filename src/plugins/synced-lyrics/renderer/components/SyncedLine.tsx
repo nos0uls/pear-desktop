@@ -1,7 +1,17 @@
-import { createEffect, For, Show, createSignal, createMemo } from 'solid-js';
+import {
+  createEffect,
+  For,
+  Show,
+  createSignal,
+  createMemo,
+  onCleanup,
+} from 'solid-js';
 import { type VirtualizerHandle } from 'virtua/solid';
 
-import { type LineLyrics } from '@/plugins/synced-lyrics/types';
+import {
+  type LineLyrics,
+  type WordLyrics,
+} from '@/plugins/synced-lyrics/types';
 
 import { _ytAPI } from '..';
 import { config, currentTime } from '../renderer';
@@ -83,6 +93,81 @@ const EmptyLine = (props: SyncedLineProps) => {
   );
 };
 
+// Word karaoke: the current line runs a rAF loop reading the player clock
+// directly (the global currentTime signal ticks at 10fps — too coarse for
+// smooth syllable sweeping). Past words are lit, upcoming dimmed, and the
+// active word gets a clip-path sweep proportional to in-word progress.
+const KaraokeLine = (props: {
+  line: LineLyrics;
+  status: 'upcoming' | 'current' | 'previous';
+  showTimeCodes: boolean;
+}) => {
+  const [now, setNow] = createSignal(0);
+  const words = createMemo(() => props.line.words ?? []);
+  const lineHasSpaces = createMemo(() => props.line.text.includes(' '));
+
+  createEffect(() => {
+    if (props.status !== 'current') return;
+
+    let raf = 0;
+    const tick = () => {
+      setNow((_ytAPI?.getCurrentTime() ?? 0) * 1000);
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    onCleanup(() => cancelAnimationFrame(raf));
+  });
+
+  const wordState = (word: WordLyrics) => {
+    if (props.status === 'previous') return 'past';
+    if (props.status === 'upcoming') return 'upcoming';
+    const t = now();
+    if (t >= word.timeInMs + word.duration) return 'past';
+    if (t >= word.timeInMs) return 'active';
+    return 'upcoming';
+  };
+
+  const wordProgress = (word: WordLyrics) => {
+    if (word.duration <= 0) return 1;
+    return Math.min(1, Math.max(0, (now() - word.timeInMs) / word.duration));
+  };
+
+  return (
+    <span class="karaoke-words">
+      <For each={words()}>
+        {(word) => {
+          const trailing = !/\s$/.test(word.word) && lineHasSpaces() ? ' ' : '';
+          return (
+            <span
+              class="karaoke-word"
+              classList={{
+                past: wordState(word) === 'past',
+                active: wordState(word) === 'active',
+                upcoming: wordState(word) === 'upcoming',
+              }}
+            >
+              <span class="karaoke-word-dim">{word.word + trailing}</span>
+              <span
+                class="karaoke-word-lit"
+                style={{
+                  'clip-path':
+                    wordState(word) === 'active'
+                      ? `inset(0 ${((1 - wordProgress(word)) * 100).toFixed(1)}% 0 0)`
+                      : wordState(word) === 'past'
+                        ? 'inset(0 0% 0 0)'
+                        : 'inset(0 100% 0 0)',
+                }}
+              >
+                {word.word + trailing}
+              </span>
+            </span>
+          );
+        }}
+      </For>
+    </span>
+  );
+};
+
 export const SyncedLine = (props: SyncedLineProps) => {
   const [text, setText] = createSignal(props.line.text.trim());
   createEffect(() => {
@@ -140,24 +225,35 @@ export const SyncedLine = (props: SyncedLineProps) => {
             style={{ 'display': 'flex', 'flex-direction': 'column' }}
           >
             <span>
-              <For each={text().split(' ')}>
-                {(word, index) => {
-                  return (
-                    <span
-                      style={{
-                        'transition-delay': `${index() * 0.05}s`,
-                        'animation-delay': `${index() * 0.05}s`,
-                      }}
-                    >
-                      <yt-formatted-string
-                        text={{
-                          runs: [{ text: `${word} ` }],
-                        }}
-                      />
-                    </span>
-                  );
-                }}
-              </For>
+              <Show
+                when={props.line.words?.length}
+                fallback={
+                  <For each={text().split(' ')}>
+                    {(word, index) => {
+                      return (
+                        <span
+                          style={{
+                            'transition-delay': `${index() * 0.05}s`,
+                            'animation-delay': `${index() * 0.05}s`,
+                          }}
+                        >
+                          <yt-formatted-string
+                            text={{
+                              runs: [{ text: `${word} ` }],
+                            }}
+                          />
+                        </span>
+                      );
+                    }}
+                  </For>
+                }
+              >
+                <KaraokeLine
+                  line={props.line}
+                  status={props.status}
+                  showTimeCodes={config()?.showTimeCodes ?? false}
+                />
+              </Show>
             </span>
 
             <Show

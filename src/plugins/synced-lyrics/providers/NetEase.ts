@@ -36,12 +36,24 @@ interface NetEaseSong {
 
 const YRC_LINE_RE = /^\[(\d+),(\d+)](.*)/;
 
-// YRC format: [lineStart,lineDuration](wordStart,wordDuration,0)word...
-// Word-level timing is collapsed into full line text.
+// YRC format: [lineStart,lineDuration](wordOffset,wordDuration,0)word...
+// Word offsets are relative to the line start.
+const YRC_WORD_TAG_RE = /\((\d+),(\d+),\d+\)/g;
+
 const parseYrc = (
   text: string,
-): { timeInMs: number; duration: number; text: string }[] => {
-  const lines: { timeInMs: number; duration: number; text: string }[] = [];
+): {
+  timeInMs: number;
+  duration: number;
+  text: string;
+  words?: { timeInMs: number; duration: number; word: string }[];
+}[] => {
+  const lines: {
+    timeInMs: number;
+    duration: number;
+    text: string;
+    words?: { timeInMs: number; duration: number; word: string }[];
+  }[] = [];
   for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith('{')) continue;
@@ -55,10 +67,33 @@ const parseYrc = (
 
     // Word timing tags are interleaved with the text; removing them
     // yields the full line text (equivalent to the Java word-stitching).
-    const text = content.replace(/\(\d+,\d+,\d+\)/g, '').trim();
-    if (!text) continue;
+    const lineText = content.replace(/\(\d+,\d+,\d+\)/g, '').trim();
+    if (!lineText) continue;
 
-    lines.push({ timeInMs: lineStart, duration: lineDuration, text });
+    const words: { timeInMs: number; duration: number; word: string }[] = [];
+    YRC_WORD_TAG_RE.lastIndex = 0;
+    const tags = [...content.matchAll(YRC_WORD_TAG_RE)];
+    for (let i = 0; i < tags.length; i++) {
+      const tag = tags[i];
+      const wordStart = parseInt(tag[1]);
+      const wordDuration = parseInt(tag[2]);
+      const textStart = tag.index + tag[0].length;
+      const textEnd = i + 1 < tags.length ? tags[i + 1].index : content.length;
+      const word = content.slice(textStart, textEnd);
+      if (!word.trim()) continue;
+      words.push({
+        timeInMs: lineStart + wordStart,
+        duration: wordDuration,
+        word,
+      });
+    }
+
+    lines.push({
+      timeInMs: lineStart,
+      duration: lineDuration,
+      text: lineText,
+      ...(words.length > 0 ? { words } : {}),
+    });
   }
   lines.sort((a, b) => a.timeInMs - b.timeInMs);
   return lines;
@@ -275,6 +310,7 @@ export class NetEase implements LyricProvider {
             timeInMs: l.timeInMs,
             duration: l.duration,
             text: l.text,
+            ...(l.words.length > 0 ? { words: l.words } : {}),
           })),
         };
       }
@@ -322,6 +358,7 @@ export class NetEase implements LyricProvider {
             duration: l.duration,
             text: l.text,
             status: 'upcoming' as const,
+            ...(l.words ? { words: l.words } : {}),
           })),
           lyrics: result.plain,
         };

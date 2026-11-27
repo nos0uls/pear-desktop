@@ -8,7 +8,7 @@ interface LRCLine {
   timeInMs: number;
   duration: number;
   text: string;
-  words: { timeInMs: number; word: string }[];
+  words: { timeInMs: number; duration: number; word: string }[];
 }
 
 interface LRCParserResult {
@@ -80,7 +80,7 @@ export const LRC = {
         const secondsMs = parseInt(seconds) * 1000;
         const timeInMs = minutesMs + secondsMs + parseInt(milliseconds);
 
-        return { timeInMs, word: word.trim() };
+        return { timeInMs, duration: 0, word: word.trim() };
       }).filter(({ word }) => word.length > 0);
 
       if (words.length) {
@@ -103,6 +103,9 @@ export const LRC = {
     // otherwise each duration is skewed by the offset
     for (const line of lrc.lines) {
       line.timeInMs += offset;
+      for (const word of line.words) {
+        word.timeInMs += offset;
+      }
     }
     for (let i = 0; i < lrc.lines.length; i++) {
       const current = lrc.lines[i];
@@ -110,6 +113,28 @@ export const LRC = {
 
       if (next) {
         current.duration = next.timeInMs - current.timeInMs;
+      }
+    }
+
+    for (const line of lrc.lines) {
+      const lineEnd = Number.isFinite(line.duration)
+        ? line.timeInMs + line.duration
+        : Infinity;
+      for (let i = 0; i < line.words.length; i++) {
+        const word = line.words[i] as {
+          timeInMs: number;
+          word: string;
+          duration?: number;
+        };
+        const next = line.words[i + 1];
+        if (next) {
+          word.duration = next.timeInMs - word.timeInMs;
+        } else if (Number.isFinite(lineEnd)) {
+          word.duration = Math.max(200, lineEnd - word.timeInMs);
+        } else {
+          // Last word of the song: no boundary to measure against
+          word.duration = 1000;
+        }
       }
     }
 

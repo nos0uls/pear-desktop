@@ -18,6 +18,12 @@ export type SyncedLyricsPluginConfig = {
 
 export type LineLyricsStatus = 'previous' | 'current' | 'upcoming';
 
+export type WordLyrics = {
+  timeInMs: number;
+  duration: number;
+  word: string;
+};
+
 export type LineLyrics = {
   time: string;
   timeInMs: number;
@@ -25,6 +31,7 @@ export type LineLyrics = {
 
   text: string;
   status: LineLyricsStatus;
+  words?: WordLyrics[];
 };
 
 export type LineEffect = 'fancy' | 'scale' | 'offset' | 'focus';

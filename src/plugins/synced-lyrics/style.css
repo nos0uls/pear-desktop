@@ -271,3 +271,38 @@ div:has(> .lyrics-picker) {
 .lyrics-picker mdui-icon-warning {
   font-size: 24px;
 }
+
+/* Word-level karaoke highlighting */
+.karaoke-words {
+  white-space: pre-wrap;
+  /* The outer per-line opacity rule (.text-lyrics > span > span) would
+     multiply with the per-word layers and double-dim past lines; word
+     layers carry their own dimming instead. */
+  opacity: 1 !important;
+}
+
+.karaoke-word {
+  position: relative;
+  display: inline-block;
+  white-space: pre;
+}
+
+.karaoke-word-dim {
+  opacity: var(--lyrics-inactive-opacity);
+}
+
+.karaoke-word-lit {
+  position: absolute;
+  inset: 0;
+  opacity: 1;
+  pointer-events: none;
+  /* Clip-path is driven per frame from the player clock for the active
+     word; past words are fully lit, upcoming fully clipped. */
+}
+
+/* Past lines stay lit but softer than the active line — matching the
+   karaoke convention where sung text remains readable. Upcoming lines
+   are fully clipped, so only the dim layer shows. */
+.synced-line.previous .karaoke-word-lit {
+  opacity: 0.7;
+}

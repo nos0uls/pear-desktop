@@ -1,4 +1,4 @@
-import type { LineLyrics } from '../types';
+import type { LineLyrics, WordLyrics } from '../types';
 
 // Reduced TTML parser: extracts line-level timing from Apple/AMLL-style TTML.
 // Syllable-level timing, duet agents, translations and romanization metadata
@@ -67,6 +67,32 @@ const mainText = (element: Element): string => {
   return text.replace(/\s+/g, ' ').trim();
 };
 
+// Word-level spans: direct child spans of the line that carry their own
+// begin/end attributes. Role-spans (translations/background) are skipped.
+const extractWords = (p: Element): WordLyrics[] => {
+  const words: WordLyrics[] = [];
+  for (const child of p.children) {
+    if (child.tagName !== 'span') continue;
+    const role = child.getAttribute('ttm:role') ?? child.getAttribute('role');
+    if (role && SKIPPED_ROLES.has(role)) continue;
+
+    const begin = parseTime(child.getAttribute('begin'));
+    const end = parseTime(child.getAttribute('end'));
+    if (begin === null || end === null) continue;
+
+    const word = (child.textContent ?? '').replace(/\s+/g, ' ');
+    if (!word.trim()) continue;
+
+    words.push({
+      timeInMs: begin,
+      duration: Math.max(0, end - begin),
+      word,
+    });
+  }
+  words.sort((a, b) => a.timeInMs - b.timeInMs);
+  return words;
+};
+
 export const TTML = {
   parse(ttml: string): LineLyrics[] {
     const doc = new DOMParser().parseFromString(ttml, 'text/xml');
@@ -81,12 +107,15 @@ export const TTML = {
       const text = mainText(p);
       if (!text) continue;
 
+      const words = extractWords(p);
+
       lines.push({
         time: millisToTimestamp(begin),
         timeInMs: begin,
         duration: end - begin,
         text,
         status: 'upcoming',
+        ...(words.length > 0 ? { words } : {}),
       });
     }
 

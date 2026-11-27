@@ -1,6 +1,7 @@
 import { netFetch } from './env';
 
 import { LRC } from '../parsers/lrc';
+import { millisToTimestamp } from '../parsers/ttml';
 
 import type { LyricProvider, LyricResult, SearchSongInfo } from '../types';
 
@@ -155,7 +156,15 @@ export class Musixmatch implements LyricProvider {
     const body = obj(obj(root?.message)?.body);
     const macroCalls = obj(body?.macro_calls);
 
-    // Prefer line-synced subtitles (LRC format)
+    // Prefer richsync (word-level JSON), then line-synced LRC subtitles
+    const richMsg = obj(obj(macroCalls?.['track.richsync.get'])?.message);
+    const richBody = obj(obj(richMsg?.body)?.richsync);
+    const richsyncBody = richBody?.richsync_body;
+    if (typeof richsyncBody === 'string' && richsyncBody.trim()) {
+      const lines = parseRichsync(richsyncBody);
+      if (lines.length > 0) return { lines };
+    }
+
     const subtitlesMsg = obj(obj(macroCalls?.['track.subtitles.get'])?.message);
     const subtitlesBody = obj(subtitlesMsg?.body);
     const subtitleList = Array.isArray(subtitlesBody?.subtitle_list)
@@ -176,15 +185,6 @@ export class Musixmatch implements LyricProvider {
       }
     }
 
-    // Fall back to richsync (word-level JSON) collapsed to lines
-    const richMsg = obj(obj(macroCalls?.['track.richsync.get'])?.message);
-    const richBody = obj(obj(richMsg?.body)?.richsync);
-    const richsyncBody = richBody?.richsync_body;
-    if (typeof richsyncBody === 'string' && richsyncBody.trim()) {
-      const lines = parseRichsync(richsyncBody);
-      if (lines.length > 0) return { lines };
-    }
-
     // Last resort: plain lyrics
     const lyricsMsg = obj(obj(macroCalls?.['track.lyrics.get'])?.message);
     const lyricsBody = obj(obj(lyricsMsg?.body)?.lyrics);
@@ -199,34 +199,63 @@ export class Musixmatch implements LyricProvider {
   }
 }
 
-// Richsync body: JSON array of {l: [{c: char}...], x: fulltext, ts: start, te: end}
+// Richsync body: JSON array of lines:
+// {ts, te, x, l: [{c: chunkText, o: offsetSecondsRelativeToTs}]}
+const MIN_WORD_MS = 100;
+const BRIDGING_THRESHOLD_MS = 2500;
+
 const parseRichsync = (body: string): NonNullable<LyricResult['lines']> => {
   try {
     const entries = JSON.parse(body) as {
       ts?: number;
       te?: number;
       x?: string;
+      l?: { c?: string; o?: number }[];
     }[];
     const lines: NonNullable<LyricResult['lines']> = [];
     for (const entry of entries) {
       if (entry.ts == null || !entry.x?.trim()) continue;
-      const startMs = Math.round(entry.ts * 1000);
-      const endMs = entry.te != null ? Math.round(entry.te * 1000) : startMs;
+      const lineStartMs = Math.round(entry.ts * 1000);
+      const lineEndMs = Math.round((entry.te ?? entry.ts) * 1000);
+
+      const words: { timeInMs: number; duration: number; word: string }[] = [];
+      const chunks = entry.l ?? [];
+      for (let j = 0; j < chunks.length; j++) {
+        const chunk = chunks[j];
+        if (!chunk.c?.trim()) continue;
+        const ws = Math.round((entry.ts + (chunk.o ?? 0)) * 1000);
+        const next = chunks[j + 1];
+        let we: number;
+        if (next) {
+          const nextWs = Math.round((entry.ts + (next.o ?? 0)) * 1000);
+          we =
+            nextWs > ws && nextWs - ws <= BRIDGING_THRESHOLD_MS
+              ? nextWs
+              : Math.min(
+                  Math.max(ws + MIN_WORD_MS, nextWs),
+                  ws + BRIDGING_THRESHOLD_MS,
+                );
+        } else {
+          we = lineEndMs;
+        }
+        if (we <= ws) we = ws + 150;
+        words.push({
+          timeInMs: ws,
+          duration: we - ws,
+          word: chunk.c,
+        });
+      }
+
       lines.push({
-        time: '',
-        timeInMs: startMs,
-        duration: endMs - startMs,
+        time: millisToTimestamp(lineStartMs),
+        timeInMs: lineStartMs,
+        duration: lineEndMs - lineStartMs,
         text: entry.x.trim(),
         status: 'upcoming',
+        ...(words.length > 0 ? { words } : {}),
       });
     }
     lines.sort((a, b) => a.timeInMs - b.timeInMs);
-    for (const line of lines) {
-      const minutes = Math.floor(line.timeInMs / 60000);
-      const seconds = Math.floor((line.timeInMs % 60000) / 1000);
-      const centiseconds = Math.floor((line.timeInMs % 1000) / 10);
-      line.time = `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}.${String(centiseconds).padStart(2, '0')}`;
-    }
     return lines;
   } catch {
     return [];
