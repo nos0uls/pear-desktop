@@ -42,20 +42,6 @@ const LocalStorageSchema = z.object({
   provider: ProviderNameSchema,
 });
 
-// Carousel order is dynamic: providers with actual content sort first,
-// failed/empty ones sink to the back. The bias only grows as providers
-// settle (fetching → done), so the order stabilizes within seconds and
-// the user never lands on a dead tab while a sibling has lyrics.
-export const orderedProviders = runWithOwner(reactiveOwner, () =>
-  createMemo(() =>
-    Array.from(providerNames).sort((a, b) => providerBias(b) - providerBias(a)),
-  ),
-)!;
-
-export const providerIdx = runWithOwner(reactiveOwner, () =>
-  createMemo(() => orderedProviders().indexOf(lyricsStore.provider)),
-)!;
-
 const shouldSwitchProvider = (providerData: ProviderState) => {
   if (providerData.state === 'error') return true;
   if (providerData.state === 'fetching') return true;
@@ -88,6 +74,20 @@ const pickBestProvider = () => {
 
   return { provider: providers[0], force: false };
 };
+
+// Carousel order is dynamic: providers with actual content sort first,
+// failed/empty ones sink to the back. The bias only grows as providers
+// settle (fetching → done), so the order stabilizes within seconds and
+// the user never lands on a dead tab while a sibling has lyrics.
+export const orderedProviders = runWithOwner(reactiveOwner, () =>
+  createMemo(() =>
+    Array.from(providerNames).sort((a, b) => providerBias(b) - providerBias(a)),
+  ),
+)!;
+
+export const providerIdx = runWithOwner(reactiveOwner, () =>
+  createMemo(() => orderedProviders().indexOf(lyricsStore.provider)),
+)!;
 
 const [hasManuallySwitchedProvider, setHasManuallySwitchedProvider] =
   createSignal(false);
