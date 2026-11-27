@@ -1,24 +1,37 @@
+import prompt from 'custom-electron-prompt';
+
 import { t } from '@/i18n';
 import { setAudioChainSegment } from '@/plugins/utils/renderer';
+import promptOptions from '@/providers/prompt-options';
 import { createPlugin } from '@/utils';
 
+import type { RendererContext } from '@/types/contexts';
 import type { MusicPlayer } from '@/types/music-player';
 
-// Perceptual logarithmic scale: slider 0..1 maps linearly in dB over
-// [-DYNAMIC_RANGE_DB, 0] dB, with 0 mapped to exact silence (0).
-const DYNAMIC_RANGE_DB = 50;
+// Perceptually linear scale (Stevens' power law): perceived loudness is
+// proportional to amplitude^0.6, so amplitude = slider^(1/0.6) ≈ slider^1.67
+// makes the slider feel linear — 50% sounds half as loud, 25% a quarter.
+const DEFAULT_EXPONENT = 5 / 3;
+const MIN_EXPONENT = 1;
+const MAX_EXPONENT = 3;
 
-const toLogGain = (volume: number): number => {
+let currentExponent = DEFAULT_EXPONENT;
+
+const clampExponent = (exponent: number): number =>
+  Number.isFinite(exponent)
+    ? Math.min(MAX_EXPONENT, Math.max(MIN_EXPONENT, exponent))
+    : DEFAULT_EXPONENT;
+
+const toPerceptualGain = (volume: number): number => {
   if (!Number.isFinite(volume) || volume <= 0) return 0;
   if (volume >= 1) return 1;
-  return 10 ** ((-DYNAMIC_RANGE_DB * (1 - volume)) / 20);
+  return volume ** currentExponent;
 };
 
-const fromLogGain = (gain: number): number => {
+const fromPerceptualGain = (gain: number): number => {
   if (!Number.isFinite(gain) || gain <= 0) return 0;
   if (gain >= 1) return 1;
-  const dbOffset = (20 * Math.log10(gain)) / DYNAMIC_RANGE_DB;
-  return Math.max(0, 1 + dbOffset);
+  return gain ** (1 / currentExponent);
 };
 
 export default createPlugin({
@@ -27,7 +40,51 @@ export default createPlugin({
   restartNeeded: false,
   config: {
     enabled: false,
+    /**
+     * Power-law exponent of the volume curve:
+     * 1 = linear, 5/3 ≈ 1.67 = perceptually linear, 3 = VLC/mpv-like.
+     */
+    exponent: DEFAULT_EXPONENT,
   },
+  menu: ({ getConfig, setConfig, window }) => [
+    {
+      label: t('plugins.exponential-volume.menu.curve-exponent'),
+      type: 'normal',
+      async click() {
+        const config = await getConfig();
+
+        const res = (await prompt(
+          {
+            title: t('plugins.exponential-volume.prompt.curve-exponent.title'),
+            type: 'multiInput',
+            multiInputOptions: [
+              {
+                label: t(
+                  'plugins.exponential-volume.prompt.curve-exponent.label',
+                ),
+                inputAttrs: {
+                  type: 'number',
+                  required: true,
+                  min: String(MIN_EXPONENT),
+                  max: String(MAX_EXPONENT),
+                  step: '0.01',
+                },
+                value: config.exponent ?? DEFAULT_EXPONENT,
+              },
+            ],
+            width: 420,
+            ...promptOptions(),
+          },
+          window,
+        ).catch(console.error)) as [string] | undefined;
+
+        if (!res) return;
+
+        const exponent = clampExponent(Number(res[0]));
+        await setConfig({ ...config, exponent });
+      },
+    },
+  ],
   renderer: {
     originalDescriptor: undefined as PropertyDescriptor | undefined,
     storedOriginalVolumes: new WeakMap<HTMLMediaElement, number>(),
@@ -38,7 +95,13 @@ export default createPlugin({
       | ((event: CustomEvent<Compressor>) => void)
       | null,
 
-    onPlayerApiReady(playerApi: MusicPlayer) {
+    async onPlayerApiReady(
+      playerApi: MusicPlayer,
+      context: RendererContext<{ enabled: boolean; exponent: number }>,
+    ) {
+      const config = await context.getConfig();
+      currentExponent = clampExponent(config.exponent);
+
       const video = document.querySelector<HTMLMediaElement>('video');
       const descriptor =
         this.originalDescriptor ??
@@ -70,7 +133,7 @@ export default createPlugin({
           if (stored !== undefined) return stored;
 
           const nativeVol = (descriptor.get?.call(this) as number) ?? 0;
-          return fromLogGain(nativeVol);
+          return fromPerceptualGain(nativeVol);
         },
         set(this: HTMLMediaElement, originalVolume: number) {
           const clamped = Number.isFinite(originalVolume)
@@ -78,7 +141,7 @@ export default createPlugin({
             : 0;
           storedOriginalVolumes.set(this, clamped);
 
-          const gain = toLogGain(clamped);
+          const gain = toPerceptualGain(clamped);
           const { gainNode, audioContext, mainVideo } = getChainState();
           if (gainNode && audioContext && this === mainVideo) {
             descriptor.set?.call(this, clamped > 0 ? 1 : 0);
@@ -108,7 +171,7 @@ export default createPlugin({
           playerApi.getVolume() / 100;
 
         this.gainNode.gain.setValueAtTime(
-          toLogGain(currentVol),
+          toPerceptualGain(currentVol),
           audioContext.currentTime,
         );
         setAudioChainSegment(
@@ -132,7 +195,19 @@ export default createPlugin({
 
       if (video) {
         const initial = storedOriginalVolumes.get(video) ?? 1;
-        descriptor.set?.call(video, toLogGain(initial));
+        descriptor.set?.call(video, toPerceptualGain(initial));
+      }
+    },
+
+    onConfigChange(newConfig: { enabled: boolean; exponent: number }) {
+      currentExponent = clampExponent(newConfig.exponent);
+
+      // Re-apply the current volume through the overridden setter so the
+      // new curve takes effect immediately.
+      const video = document.querySelector<HTMLMediaElement>('video');
+      const stored = video ? this.storedOriginalVolumes.get(video) : undefined;
+      if (video && stored !== undefined) {
+        video.volume = stored;
       }
     },
 

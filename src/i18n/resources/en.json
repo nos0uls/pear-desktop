@@ -591,7 +591,16 @@
     },
     "exponential-volume": {
       "description": "Makes the volume slider exponential so it's easier to select lower volumes.",
-      "name": "Exponential Volume"
+      "menu": {
+        "curve-exponent": "Curve exponent"
+      },
+      "name": "Exponential Volume",
+      "prompt": {
+        "curve-exponent": {
+          "label": "Exponent (1 = linear, 1.67 = perceptual, 3 = VLC-like)",
+          "title": "Volume curve exponent"
+        }
+      }
     },
     "in-app-menu": {
       "description": "Gives menu-bars a fancy, dark or album-color look",
