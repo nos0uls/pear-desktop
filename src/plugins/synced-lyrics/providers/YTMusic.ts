@@ -124,7 +124,23 @@ export class YTMusic implements LyricProvider {
     });
   }
 
-  private fetchBrowse(browseId: string) {
+  private async fetchBrowse(browseId: string) {
+    // Prefer the app's own authenticated network manager: the lyrics browse
+    // endpoint returns real data only for signed-in sessions, and the proxy
+    // is an external volunteer service that is frequently down.
+    const app = document.querySelector<MusicPlayerAppElement>('ytmusic-app');
+
+    if (app) {
+      try {
+        return await app.networkManager.fetch<
+          BrowseData,
+          { browseId: string }
+        >('/browse?prettyPrint=false', { browseId });
+      } catch {
+        // fall through to the public proxy below
+      }
+    }
+
     return fetch(this.PROXIED_ENDPOINT + 'browse?prettyPrint=false', {
       headers,
       method: 'POST',
