@@ -27,3 +27,15 @@ export let netFetch: NetFetch;
 export const setNetFetch = (fetcher: NetFetch) => {
   netFetch = fetcher;
 };
+
+export type CryptoOp =
+  | { type: 'aes-128-ecb-encrypt'; key: string; data: string }
+  | { type: 'aes-128-ecb-decrypt'; key: string; dataBase64: string }
+  | { type: 'md5'; data: string };
+
+export type CryptoFetch = (op: CryptoOp) => Promise<string>;
+
+export let cryptoFetch: CryptoFetch;
+export const setCrypto = (fetcher: CryptoFetch) => {
+  cryptoFetch = fetcher;
+};

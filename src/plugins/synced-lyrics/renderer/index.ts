@@ -6,7 +6,7 @@ import { isVisible, setConfig, setCurrentTime } from './renderer';
 import { fetchLyrics } from './store';
 import { lyricsTabSeen, selectors, tabStates } from './utils';
 
-import { _ytAPI, setNetFetch, setYtAPI } from '../providers/env';
+import { _ytAPI, setCrypto, setNetFetch, setYtAPI } from '../providers/env';
 
 import type { SyncedLyricsPluginConfig } from '../types';
 import type { SongInfo } from '@/providers/song-info';
@@ -94,6 +94,7 @@ export const renderer = createRenderer<
 
   async start(ctx: RendererContext<SyncedLyricsPluginConfig>) {
     setNetFetch(ctx.ipc.invoke.bind(ctx.ipc, 'synced-lyrics:fetch'));
+    setCrypto(ctx.ipc.invoke.bind(ctx.ipc, 'synced-lyrics:crypto'));
 
     setConfig(await ctx.getConfig());
 

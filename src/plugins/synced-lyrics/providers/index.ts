@@ -6,6 +6,11 @@ export enum ProviderNames {
   YTMusic = 'YTMusic',
   LRCLib = 'LRCLib',
   LyricsGenius = 'LyricsGenius',
+  SimpMusic = 'SimpMusic',
+  Blyrics = 'bLyrics',
+  AMLL = 'AMLL',
+  NetEase = 'NetEase',
+  Musixmatch = 'Musixmatch',
   // Megalobiz = 'Megalobiz',
 }
 

@@ -132,10 +132,10 @@ export class YTMusic implements LyricProvider {
 
     if (app) {
       try {
-        return await app.networkManager.fetch<
-          BrowseData,
-          { browseId: string }
-        >('/browse?prettyPrint=false', { browseId });
+        return await app.networkManager.fetch<BrowseData, { browseId: string }>(
+          '/browse?prettyPrint=false',
+          { browseId },
+        );
       } catch {
         // fall through to the public proxy below
       }
