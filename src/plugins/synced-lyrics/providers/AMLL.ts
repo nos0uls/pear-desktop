@@ -10,6 +10,14 @@ interface AmlSearchItem {
   artistNames?: string[];
 }
 
+const parseJson = <T>(body: string): T => {
+  try {
+    return JSON.parse(body) as T;
+  } catch {
+    throw new Error('AMLL: invalid JSON response');
+  }
+};
+
 // Ported from MorpheApp/morphe-patches AMLLProvider.
 // AMLL (Apple Music-like lyrics) database with syllable-synced TTML.
 export class AMLL implements LyricProvider {
@@ -41,9 +49,7 @@ export class AMLL implements LyricProvider {
     );
     if (status !== 200) return null;
 
-    const root = JSON.parse(body) as {
-      data?: { items?: AmlSearchItem[] };
-    };
+    const root = parseJson<{ data?: { items?: AmlSearchItem[] } }>(body);
     const best = root.data?.items?.[0];
     return best && best.id != null && best.id >= 0 ? best : null;
   }
@@ -69,7 +75,7 @@ export class AMLL implements LyricProvider {
       throw new Error(`AMLL: bad HTTP status ${status}`);
     }
 
-    const root = JSON.parse(body) as { data?: { lyrics?: string } };
+    const root = parseJson<{ data?: { lyrics?: string } }>(body);
     const ttml = root.data?.lyrics;
     if (!ttml) return null;
 

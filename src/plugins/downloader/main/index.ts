@@ -760,7 +760,7 @@ async function streamDownloadTranscodeToFile(
         }
       }
     } catch (error: unknown) {
-      sendError(error as Error, safeVideoName);
+      sendError(error as Error, `${metadata.artist} - ${metadata.title}`);
     }
     return false;
   });

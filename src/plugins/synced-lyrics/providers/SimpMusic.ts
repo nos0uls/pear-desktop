@@ -45,7 +45,12 @@ export class SimpMusic implements LyricProvider {
       throw new Error(`SimpMusic: bad HTTP status ${status}`);
     }
 
-    const root = JSON.parse(body) as SimpMusicResponse;
+    let root: SimpMusicResponse;
+    try {
+      root = JSON.parse(body) as SimpMusicResponse;
+    } catch {
+      throw new Error('SimpMusic: invalid JSON response');
+    }
     const entries = root.data;
     if (!entries?.length) return null;
 

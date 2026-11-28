@@ -181,7 +181,11 @@ export class NetEase implements LyricProvider {
       dataBase64: bodyBase64,
     });
     if (!decrypted) return null;
-    return JSON.parse(decrypted) as Record<string, unknown>;
+    try {
+      return JSON.parse(decrypted) as Record<string, unknown>;
+    } catch {
+      throw new Error('NetEase: invalid JSON response');
+    }
   }
 
   private async ensureInit(): Promise<void> {

@@ -31,7 +31,12 @@ export class Blyrics implements LyricProvider {
       throw new Error(`bLyrics: bad HTTP status ${status}`);
     }
 
-    const data = JSON.parse(body) as { ttml?: string };
+    let data: { ttml?: string };
+    try {
+      data = JSON.parse(body) as { ttml?: string };
+    } catch {
+      throw new Error('bLyrics: invalid JSON response');
+    }
     if (!data.ttml) return null;
 
     const lines = TTML.parse(data.ttml);

@@ -54,7 +54,7 @@ export const register = (
 
   const send = (type: DataTypes, state: Partial<PlayerState>) => {
     const message = JSON.stringify({ type, ...state });
-    sockets.forEach((socket) => {
+    for (const socket of [...sockets]) {
       try {
         socket.send(message);
       } catch {
@@ -63,7 +63,7 @@ export const register = (
         // broadcast loop
         sockets.delete(socket);
       }
-    });
+    }
   };
 
   const createPlayerState = ({

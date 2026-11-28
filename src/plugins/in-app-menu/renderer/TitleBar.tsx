@@ -279,6 +279,7 @@ export const TitleBar = (props: TitleBarProps) => {
 
   // Named references so onCleanup can detach everything onMount attached —
   // anonymous listeners would leak if the title bar ever remounts
+  const ipcCleanups: (() => void)[] = [];
   let bodyClickListener: ((e: MouseEvent) => void) | undefined;
   let layoutScrollListener: (() => void) | undefined;
   let layoutElement: HTMLElement | null = null;
@@ -311,21 +312,23 @@ export const TitleBar = (props: TitleBarProps) => {
   };
 
   onMount(() => {
-    props.ipc.on('close-all-in-app-menu-panel', async () => {
-      setIgnoreTransition(true);
-      setMenu(null);
-      await refetch();
-      setMenu(data() ?? null);
-      setIgnoreTransition(false);
-    });
-    props.ipc.on('refresh-in-app-menu', async () => {
-      setIgnoreTransition(true);
-      await refetch();
-      setMenu(data() ?? null);
-      setIgnoreTransition(false);
-    });
-    props.ipc.on('window-maximize', refetchMaximize);
-    props.ipc.on('window-unmaximize', refetchMaximize);
+    ipcCleanups.push(
+      props.ipc.on('close-all-in-app-menu-panel', async () => {
+        setIgnoreTransition(true);
+        setMenu(null);
+        await refetch();
+        setMenu(data() ?? null);
+        setIgnoreTransition(false);
+      }),
+      props.ipc.on('refresh-in-app-menu', async () => {
+        setIgnoreTransition(true);
+        await refetch();
+        setMenu(data() ?? null);
+        setIgnoreTransition(false);
+      }),
+      props.ipc.on('window-maximize', refetchMaximize),
+      props.ipc.on('window-unmaximize', refetchMaximize),
+    );
 
     // close menu when the outside of the panel or sub-panel is clicked
     bodyClickListener = (e) => {
@@ -365,6 +368,8 @@ export const TitleBar = (props: TitleBarProps) => {
   });
 
   onCleanup(() => {
+    ipcCleanups.forEach((cleanup) => cleanup());
+    ipcCleanups.length = 0;
     window.removeEventListener('mousemove', listener);
     window.removeEventListener('keydown', hotkeyListener);
     if (bodyClickListener) {

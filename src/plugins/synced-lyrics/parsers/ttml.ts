@@ -50,6 +50,22 @@ export const millisToTimestamp = (millis: number): string => {
 
 const SKIPPED_ROLES = new Set(['x-translation', 'x-romanization', 'x-bg']);
 
+// TTML producers disagree on namespace prefixes (`ttm:role` vs a renamed or
+// default namespace), so match attributes by local name instead of prefix.
+const attributeByLocalName = (
+  element: Element,
+  localName: string,
+): string | null => {
+  const direct = element.getAttribute(localName);
+  if (direct !== null) return direct;
+
+  for (const attribute of element.attributes) {
+    if (attribute.localName === localName) return attribute.value;
+  }
+
+  return null;
+};
+
 // Text of the main vocal line: direct text nodes plus spans without a
 // translation/romanization/background role.
 const mainText = (element: Element): string => {
@@ -59,7 +75,7 @@ const mainText = (element: Element): string => {
       text += node.textContent;
     } else if (node.nodeType === Node.ELEMENT_NODE) {
       const el = node as Element;
-      const role = el.getAttribute('ttm:role') ?? el.getAttribute('role');
+      const role = attributeByLocalName(el, 'role');
       if (role && SKIPPED_ROLES.has(role)) continue;
       text += el.textContent;
     }
@@ -73,11 +89,11 @@ const extractWords = (p: Element): WordLyrics[] => {
   const words: WordLyrics[] = [];
   for (const child of p.children) {
     if (child.tagName !== 'span') continue;
-    const role = child.getAttribute('ttm:role') ?? child.getAttribute('role');
+    const role = attributeByLocalName(child, 'role');
     if (role && SKIPPED_ROLES.has(role)) continue;
 
-    const begin = parseTime(child.getAttribute('begin'));
-    const end = parseTime(child.getAttribute('end'));
+    const begin = parseTime(attributeByLocalName(child, 'begin'));
+    const end = parseTime(attributeByLocalName(child, 'end'));
     if (begin === null || end === null) continue;
 
     const word = (child.textContent ?? '').replace(/\s+/g, ' ');
@@ -100,8 +116,8 @@ export const TTML = {
 
     const lines: LineLyrics[] = [];
     for (const p of doc.getElementsByTagName('p')) {
-      const begin = parseTime(p.getAttribute('begin'));
-      const end = parseTime(p.getAttribute('end'));
+      const begin = parseTime(attributeByLocalName(p, 'begin'));
+      const end = parseTime(attributeByLocalName(p, 'end'));
       if (begin === null || end === null) continue;
 
       const text = mainText(p);
